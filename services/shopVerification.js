@@ -27,7 +27,9 @@ const markShopPartiallyApprovedIfLive = async (vendorId, transactionClient) => {
   }
 };
 
-/** Re-evaluate a live shop after an active verification item is removed. */
+/** Keep a previously approved shop in review after an active item is removed.
+ * Only an explicit admin decision may approve or reject the overall shop.
+ */
 const recalculateLiveShopStatus = async (vendorId, transactionClient) => {
   const ownsTransaction = !transactionClient;
   const client = transactionClient || await db.pool.connect();
@@ -38,19 +40,10 @@ const recalculateLiveShopStatus = async (vendorId, transactionClient) => {
       [vendorId]
     );
     if (['approved', 'partially_approved'].includes(shop.rows[0]?.verification_status)) {
-      const items = await client.query(
-        `SELECT COUNT(*)::int AS total,
-                COUNT(*) FILTER (WHERE verification_status = 'approved')::int AS approved
-         FROM vendor_documents WHERE vendor_id = $1 AND status = 'active'`,
-        [vendorId]
-      );
-      const status = items.rows[0].total > 0 && items.rows[0].approved === items.rows[0].total
-        ? 'approved'
-        : 'partially_approved';
       await client.query(
-        `UPDATE vendor_shop_details SET verification_status = $1, updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = $2`,
-        [status, vendorId]
+        `UPDATE vendor_shop_details SET verification_status = 'partially_approved', updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1`,
+        [vendorId]
       );
     }
     if (ownsTransaction) await client.query('COMMIT');

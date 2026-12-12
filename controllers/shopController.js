@@ -339,11 +339,15 @@ const updateShopVerification = async (req, res) => {
 
     console.log('Updating shop verification:', { id, status, admin_comments, verifiedBy });
 
-    if (!['pending', 'approved', 'rejected'].includes(status)) {
+    if (!['approved', 'rejected'].includes(status)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid verification status. Must be pending, approved, or rejected.'
+        message: 'Invalid verification status. Must be approved or rejected.'
       });
+    }
+    const comments = typeof admin_comments === 'string' ? admin_comments.trim() : '';
+    if (status === 'rejected' && !comments) {
+      return res.status(400).json({ success: false, message: 'A comment is required when rejecting a shop.' });
     }
 
     // Check if shop exists
@@ -362,15 +366,14 @@ const updateShopVerification = async (req, res) => {
     // Update verification
     const result = await db.query(
       `UPDATE vendor_shop_details 
-       SET status = $1, 
-           admin_comments = $2, 
-           verified_by = $3, 
-           verification_status = $1,
+       SET admin_comments = $1, 
+           verified_by = $2, 
+           verification_status = $3,
            verified_at = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
        WHERE shop_id = $4
        RETURNING *`,
-      [status, admin_comments, verifiedBy, id]
+      [comments || null, verifiedBy, status, id]
     );
 
     console.log('Shop verification updated:', result.rows[0]);

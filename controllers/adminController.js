@@ -3,7 +3,10 @@ const db = require('../config/database');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const { removeVerificationItem } = require('../services/shopVerification');
+const {
+  markShopPartiallyApprovedIfLive,
+  removeVerificationItem
+} = require('../services/shopVerification');
 
 // ============================================
 // CRITICAL FIXES IMPLEMENTED:
@@ -579,7 +582,7 @@ const getVendorById = async (req, res) => {
       `SELECT document_id, document_url, document_type, is_primary, 
               verification_status, admin_comments, created_at, status
        FROM vendor_documents
-       WHERE vendor_id = $1 AND deleted_at IS NULL
+       WHERE vendor_id = $1 AND status = 'active' AND deleted_at IS NULL
        ORDER BY created_at DESC`,
       [id]
     );
@@ -616,6 +619,7 @@ const getVendorById = async (req, res) => {
 
 // Verify/Reject vendor shop
 const updateVendorVerification = async (req, res) => {
+  let client;
   try {
     const { id } = req.params;
     // Accept both 'status' and 'verification_status' from frontend
@@ -630,13 +634,18 @@ const updateVendorVerification = async (req, res) => {
       verifiedBy 
     });
 
-    // Validate status - should be 'pending', 'approved', or 'rejected' (string values)
-    const validStatuses = ['pending', 'partially_approved', 'approved', 'rejected'];
+    // Keep accepting the legacy partial status, but calculate the persisted
+    // approval state from the current active documents and images.
+    const validStatuses = ['approved', 'partially_approved', 'rejected'];
     if (!validStatuses.includes(finalStatus)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid verification status. Must be pending, partially_approved, approved, or rejected.'
+        message: 'Invalid verification status. Must be approved, partially_approved, or rejected.'
       });
+    }
+    const comments = typeof admin_comments === 'string' ? admin_comments.trim() : '';
+    if (finalStatus === 'rejected' && !comments) {
+      return res.status(400).json({ success: false, message: 'A comment is required when rejecting a shop.' });
     }
 
     // Check if vendor exists
@@ -652,39 +661,61 @@ const updateVendorVerification = async (req, res) => {
       });
     }
 
-    // Check if vendor shop details exist
-    const shopCheck = await db.query(
-      'SELECT shop_id FROM vendor_shop_details WHERE user_id = $1',
+    client = await db.pool.connect();
+    await client.query('BEGIN');
+
+    // Lock the shop while calculating and saving its final approval state so
+    // concurrent vendor uploads cannot be missed by this review decision.
+    const shopCheck = await client.query(
+      'SELECT shop_id, verification_status FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE',
       [id]
     );
 
     if (shopCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         success: false,
         message: 'Vendor shop details not found. Vendor must create shop first.'
       });
     }
 
+    let storedStatus = finalStatus;
+    if (finalStatus !== 'rejected') {
+      const itemCounts = await client.query(
+        `SELECT COUNT(*) FILTER (WHERE verification_status = 'rejected')::int AS rejected_count,
+                COUNT(*) FILTER (WHERE verification_status = 'pending')::int AS pending_count
+         FROM vendor_documents
+         WHERE vendor_id = $1 AND status = 'active' AND deleted_at IS NULL`,
+        [id]
+      );
+      const { rejected_count: rejectedCount, pending_count: pendingCount } = itemCounts.rows[0];
+
+      if (rejectedCount > 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          message: `${rejectedCount} active document(s) or image(s) are rejected. Resolve rejected items before approving this shop.`
+        });
+      }
+
+      storedStatus = pendingCount > 0 ? 'partially_approved' : 'approved';
+    }
+
     // Update shop verification status
-    const result = await db.query(
-      `WITH current_shop AS (
-         SELECT user_id, verification_status AS previous_status
-         FROM vendor_shop_details WHERE user_id = $4 FOR UPDATE
-       ), updated_shop AS (
-         UPDATE vendor_shop_details AS shop
-         SET verification_status = $1,
-             admin_comments = $2,
-             verified_by = $3,
-             verified_at = CURRENT_TIMESTAMP,
-             updated_at = CURRENT_TIMESTAMP
-         FROM current_shop
-         WHERE shop.user_id = current_shop.user_id
-         RETURNING shop.*
-       )
-       SELECT updated_shop.*, current_shop.previous_status
-       FROM updated_shop CROSS JOIN current_shop`,
-      [finalStatus, admin_comments, verifiedBy, id]
+    const previousStatus = shopCheck.rows[0].verification_status;
+    const result = await client.query(
+      `UPDATE vendor_shop_details
+       SET verification_status = $1,
+           admin_comments = $2,
+           verified_by = $3,
+           verified_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE user_id = $4
+       RETURNING *`,
+      [storedStatus, comments || null, verifiedBy, id]
     );
+
+    await client.query('COMMIT');
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Vendor shop details not found.' });
@@ -692,13 +723,11 @@ const updateVendorVerification = async (req, res) => {
 
     console.log('Vendor shop verification updated:', result.rows[0]);
     // ── Send in-app notification to vendor ──────────────────────────
-    const previousStatus = result.rows[0].previous_status;
     const updatedShop = { ...result.rows[0] };
-    delete updatedShop.previous_status;
-    const transitionedToRejected = finalStatus === 'rejected' && previousStatus !== 'rejected';
+    const transitionedToRejected = storedStatus === 'rejected' && previousStatus !== 'rejected';
     if (transitionedToRejected) {
       const notifTitle = 'Shop Verification Rejected';
-      const notifMessage = `Your shop was rejected. ${admin_comments ? 'Reason: ' + admin_comments : 'Please contact support for more details.'}`;
+      const notifMessage = `Your shop was rejected. Reason: ${comments}`;
 
       try {
         // Insert DB notification
@@ -723,7 +752,7 @@ const updateVendorVerification = async (req, res) => {
               notification: { title: notifTitle, body: notifMessage },
               data: {
                 type: 'shop_verification',
-                status: finalStatus,
+                status: storedStatus,
                 title: notifTitle,
                 message: notifMessage,
               },
@@ -741,17 +770,20 @@ const updateVendorVerification = async (req, res) => {
 
     res.json({
       success: true,
-      message: `Vendor shop ${finalStatus} successfully.`,
+      message: `Vendor shop ${storedStatus} successfully.`,
       data: updatedShop
     });
 
   } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Update vendor verification error:', error);
     res.status(500).json({
       success: false,
       message: 'Error updating vendor verification.',
       error: error.message
     });
+  } finally {
+    client?.release();
   }
 };
 
@@ -768,6 +800,10 @@ const updateDocumentVerification = async (req, res) => {
         message: 'Invalid verification status. Must be approved, rejected, or pending.'
       });
     }
+    const comments = typeof admin_comments === 'string' ? admin_comments.trim() : '';
+    if (status === 'rejected' && !comments) {
+      return res.status(400).json({ success: false, message: 'A comment is required when rejecting a document.' });
+    }
 
     client = await db.pool.connect();
     await client.query('BEGIN');
@@ -781,36 +817,12 @@ const updateDocumentVerification = async (req, res) => {
     }
 
     const vendorId = item.rows[0].vendor_id;
-    const shop = await client.query(
-      `SELECT verification_status FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE`,
-      [vendorId]
-    );
-
     await client.query(
       `UPDATE vendor_documents 
        SET verification_status = $1, admin_comments = $2, updated_at = CURRENT_TIMESTAMP
        WHERE document_id = $3 AND vendor_id = $4 AND status = 'active'`,
-      [status, admin_comments || null, documentId, vendorId]
+      [status, comments || null, documentId, vendorId]
     );
-
-    // Item review never rejects the shop. Recalculate only shops that were
-    // already live; first-time pending applications remain under explicit review.
-    if (['approved', 'partially_approved'].includes(shop.rows[0]?.verification_status)) {
-      const items = await client.query(
-        `SELECT COUNT(*)::int AS total,
-                COUNT(*) FILTER (WHERE verification_status = 'approved')::int AS approved
-         FROM vendor_documents WHERE vendor_id = $1 AND status = 'active'`,
-        [vendorId]
-      );
-      const nextShopStatus = items.rows[0].total > 0 && items.rows[0].approved === items.rows[0].total
-        ? 'approved'
-        : 'partially_approved';
-      await client.query(
-        `UPDATE vendor_shop_details SET verification_status = $1, updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = $2`,
-        [nextShopStatus, vendorId]
-      );
-    }
 
     await client.query('COMMIT');
 
@@ -1152,6 +1164,7 @@ const updateVendorShop = async (req, res) => {
 const uploadShopProfileImage = [
   upload.single('image'),
   async (req, res) => {
+    let client;
     try {
       const { id } = req.params;
       
@@ -1167,19 +1180,22 @@ const uploadShopProfileImage = [
       
       const imageUrl = `/uploads/shops/${req.file.filename}`;
       
-      const shop = await db.query(
-        'SELECT shop_id FROM vendor_shop_details WHERE user_id = $1',
+      client = await db.pool.connect();
+      await client.query('BEGIN');
+      const shop = await client.query(
+        'SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE',
         [id]
       );
       
       if (shop.rows.length === 0) {
+        await client.query('ROLLBACK');
         return res.status(404).json({
           success: false,
           message: 'Shop not found for this vendor'
         });
       }
       
-      await db.query(`
+      await client.query(`
         UPDATE vendor_documents 
         SET status = 'inactive', deleted_at = NOW()
         WHERE vendor_id = $1 
@@ -1187,13 +1203,16 @@ const uploadShopProfileImage = [
           AND status = 'active'
       `, [id]);
       
-      const result = await db.query(`
+      const result = await client.query(`
         INSERT INTO vendor_documents (
           vendor_id, document_url, document_type, is_primary, 
           verification_status, created_at, updated_at
-        ) VALUES ($1, $2, 'shop_profile_image', true, 'approved', NOW(), NOW())
+        ) VALUES ($1, $2, 'shop_profile_image', true, 'pending', NOW(), NOW())
         RETURNING *
       `, [id, imageUrl]);
+
+      await markShopPartiallyApprovedIfLive(id, client);
+      await client.query('COMMIT');
       
       console.log('✅ Profile image uploaded successfully');
       
@@ -1204,11 +1223,14 @@ const uploadShopProfileImage = [
       });
       
     } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('❌ Error uploading profile image:', error);
       res.status(500).json({
         success: false,
         message: error.message
       });
+    } finally {
+      client?.release();
     }
   }
 ];
@@ -1266,12 +1288,13 @@ const uploadShopGalleryImages = [
           INSERT INTO vendor_documents (
             vendor_id, document_url, document_type, is_primary,
             verification_status, created_at, updated_at
-          ) VALUES ($1, $2, 'shop_gallery_image', $3, 'approved', NOW(), NOW())
+          ) VALUES ($1, $2, 'shop_gallery_image', $3, 'pending', NOW(), NOW())
           RETURNING *
         `, [id, imageUrl, isPrimary]);
       });
       
       const results = await Promise.all(insertPromises);
+      await markShopPartiallyApprovedIfLive(id);
       
       console.log(`✅ ${req.files.length} gallery image(s) uploaded successfully`);
       
@@ -1453,6 +1476,7 @@ const uploadVendorDocument = [
         ) VALUES ($1, $2, $3, 'pending', NOW(), NOW())
         RETURNING *
       `, [id, documentUrl, document_type]);
+      await markShopPartiallyApprovedIfLive(id);
       
       console.log('✅ Document uploaded successfully');
       
