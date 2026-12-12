@@ -159,6 +159,7 @@ const getAllShops = async (req, res) => {
          WHERE vendor_id = u.user_id 
            AND document_type IN ('shop_profile_image', 'shop_gallery_image')
            AND status = 'active' 
+           AND verification_status = 'approved'
          ORDER BY is_primary DESC, created_at DESC
          LIMIT 1) as profile_image,
         (SELECT COUNT(*) FROM vendor_services vs 
@@ -171,7 +172,7 @@ const getAllShops = async (req, res) => {
       WHERE u.user_type = 'VENDOR' 
         AND u.status = 'active' 
         AND vsd.status = 'active'
-        AND vsd.verification_status = 'approved'
+        AND vsd.verification_status IN ('approved', 'partially_approved')
     `;
 
     const params = [];
@@ -314,8 +315,9 @@ const getShopDetails = async (req, res) => {
       LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
       WHERE vsd.shop_id = $1 
+        AND vsd.status = 'active'
         AND u.status = 'active' 
-        AND u.status = 'active' 
+        AND vsd.verification_status IN ('approved', 'partially_approved')
     `;
 
     const shop = await db.query(shopQuery, [shopId]);

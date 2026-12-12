@@ -3,6 +3,7 @@ const db = require('../config/database');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { removeVerificationItem } = require('../services/shopVerification');
 
 // ============================================
 // CRITICAL FIXES IMPLEMENTED:
@@ -630,11 +631,11 @@ const updateVendorVerification = async (req, res) => {
     });
 
     // Validate status - should be 'pending', 'approved', or 'rejected' (string values)
-    const validStatuses = ['pending', 'approved', 'rejected'];
+    const validStatuses = ['pending', 'partially_approved', 'approved', 'rejected'];
     if (!validStatuses.includes(finalStatus)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid verification status. Must be pending, approved, or rejected.'
+        message: 'Invalid verification status. Must be pending, partially_approved, approved, or rejected.'
       });
     }
 
@@ -664,49 +665,40 @@ const updateVendorVerification = async (req, res) => {
       });
     }
 
-    // BUG 31: Before final approval, ensure all documents are approved
-    if (finalStatus === 'approved') {
-      const docs = await db.query(
-        'SELECT document_id, verification_status FROM vendor_documents WHERE vendor_id = $1 AND status = \'active\'',
-        [id]
-      );
-      if (docs.rows.length > 0) {
-        const allApproved = docs.rows.every(d => d.verification_status === 'approved');
-        if (!allApproved) {
-          return res.status(400).json({
-            success: false,
-            message: 'All documents must be approved before final vendor approval.'
-          });
-        }
-      }
-    }
-
     // Update shop verification status
     const result = await db.query(
-      `UPDATE vendor_shop_details
-       SET verification_status = $1,
-           admin_comments = $2,
-           verified_by = $3,
-           verified_at = CURRENT_TIMESTAMP,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE user_id = $4
-       RETURNING *`,
+      `WITH current_shop AS (
+         SELECT user_id, verification_status AS previous_status
+         FROM vendor_shop_details WHERE user_id = $4 FOR UPDATE
+       ), updated_shop AS (
+         UPDATE vendor_shop_details AS shop
+         SET verification_status = $1,
+             admin_comments = $2,
+             verified_by = $3,
+             verified_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         FROM current_shop
+         WHERE shop.user_id = current_shop.user_id
+         RETURNING shop.*
+       )
+       SELECT updated_shop.*, current_shop.previous_status
+       FROM updated_shop CROSS JOIN current_shop`,
       [finalStatus, admin_comments, verifiedBy, id]
     );
 
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Vendor shop details not found.' });
+    }
+
     console.log('Vendor shop verification updated:', result.rows[0]);
     // ── Send in-app notification to vendor ──────────────────────────
-    const isApproved = finalStatus === 'approved';
-    const isRejected = finalStatus === 'rejected';
-
-    if (isApproved || isRejected) {
-      const notifTitle = isApproved
-          ? '🎉 Shop Approved!'
-          : '❌ Shop Verification Update';
-
-      const notifMessage = isApproved
-          ? 'Congratulations! Your shop has been approved. You can now start accepting bookings.'
-          : `Your shop verification was not approved. ${admin_comments ? 'Reason: ' + admin_comments : 'Please contact support for more details.'}`;
+    const previousStatus = result.rows[0].previous_status;
+    const updatedShop = { ...result.rows[0] };
+    delete updatedShop.previous_status;
+    const transitionedToRejected = finalStatus === 'rejected' && previousStatus !== 'rejected';
+    if (transitionedToRejected) {
+      const notifTitle = 'Shop Verification Rejected';
+      const notifMessage = `Your shop was rejected. ${admin_comments ? 'Reason: ' + admin_comments : 'Please contact support for more details.'}`;
 
       try {
         // Insert DB notification
@@ -750,7 +742,7 @@ const updateVendorVerification = async (req, res) => {
     res.json({
       success: true,
       message: `Vendor shop ${finalStatus} successfully.`,
-      data: result.rows[0]
+      data: updatedShop
     });
 
   } catch (error) {
@@ -765,6 +757,7 @@ const updateVendorVerification = async (req, res) => {
 
 // Update document verification status
 const updateDocumentVerification = async (req, res) => {
+  let client;
   try {
     const { documentId } = req.params;
     const { status, admin_comments } = req.body;
@@ -776,20 +769,50 @@ const updateDocumentVerification = async (req, res) => {
       });
     }
 
-    const result = await db.query(
-      `UPDATE vendor_documents 
-       SET verification_status = $1, admin_comments = $2, updated_at = CURRENT_TIMESTAMP
-       WHERE document_id = $3
-       RETURNING vendor_id`,
-      [status, admin_comments, documentId]
+    client = await db.pool.connect();
+    await client.query('BEGIN');
+    const item = await client.query(
+      `SELECT vendor_id FROM vendor_documents WHERE document_id = $1 AND status = 'active'`,
+      [documentId]
+    );
+    if (item.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Document not found.' });
+    }
+
+    const vendorId = item.rows[0].vendor_id;
+    const shop = await client.query(
+      `SELECT verification_status FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE`,
+      [vendorId]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Document not found.'
-      });
+    await client.query(
+      `UPDATE vendor_documents 
+       SET verification_status = $1, admin_comments = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE document_id = $3 AND vendor_id = $4 AND status = 'active'`,
+      [status, admin_comments || null, documentId, vendorId]
+    );
+
+    // Item review never rejects the shop. Recalculate only shops that were
+    // already live; first-time pending applications remain under explicit review.
+    if (['approved', 'partially_approved'].includes(shop.rows[0]?.verification_status)) {
+      const items = await client.query(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE verification_status = 'approved')::int AS approved
+         FROM vendor_documents WHERE vendor_id = $1 AND status = 'active'`,
+        [vendorId]
+      );
+      const nextShopStatus = items.rows[0].total > 0 && items.rows[0].approved === items.rows[0].total
+        ? 'approved'
+        : 'partially_approved';
+      await client.query(
+        `UPDATE vendor_shop_details SET verification_status = $1, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $2`,
+        [nextShopStatus, vendorId]
+      );
     }
+
+    await client.query('COMMIT');
 
     res.json({
       success: true,
@@ -797,12 +820,15 @@ const updateDocumentVerification = async (req, res) => {
     });
 
   } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Update document verification error:', error);
     res.status(500).json({
       success: false,
       message: 'Error updating document verification.',
       error: error.message
     });
+  } finally {
+    client?.release();
   }
 };
 
@@ -1284,11 +1310,10 @@ const deleteShopImage = async (req, res) => {
       });
     }
     
-    await db.query(`
-      UPDATE vendor_documents 
-      SET status = 'inactive', deleted_at = NOW()
-      WHERE document_id = $1
-    `, [imageId]);
+    const removed = await removeVerificationItem(id, imageId);
+    if (!removed) {
+      return res.status(404).json({ success: false, message: 'Image not found' });
+    }
     
     const filePath = path.join(__dirname, '..', image.rows[0].document_url);
     if (fs.existsSync(filePath)) {
@@ -1465,11 +1490,10 @@ const deleteVendorDocument = async (req, res) => {
       });
     }
     
-    await db.query(`
-      UPDATE vendor_documents 
-      SET status = 'inactive', deleted_at = NOW()
-      WHERE document_id = $1
-    `, [id]);
+    const removed = await removeVerificationItem(doc.rows[0].vendor_id, id);
+    if (!removed) {
+      return res.status(404).json({ success: false, message: 'Document not found' });
+    }
     
     console.log('✅ Document deleted successfully');
     

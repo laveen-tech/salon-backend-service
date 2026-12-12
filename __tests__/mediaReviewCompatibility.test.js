@@ -1,0 +1,97 @@
+ const request = require('supertest');
+const jwt = require('jsonwebtoken');
+const app = require('../server');
+const db = require('../config/database');
+
+const token = jwt.sign(
+  { userId: 99, userType: 'ADMIN', deviceId: 'review-test-device' },
+  process.env.JWT_SECRET,
+  { expiresIn: '1h' }
+);
+
+const authenticateRequest = () => {
+  db.query.mockResolvedValueOnce({ rows: [{ device_id: 'review-test-device' }] });
+  return { Authorization: `Bearer ${token}` };
+};
+
+beforeEach(() => {
+  db.query.mockReset();
+  db.pool.connect.mockReset();
+  db.__mockClient.query.mockReset();
+  db.__mockClient.release.mockReset();
+  db.pool.connect.mockResolvedValue(db.__mockClient);
+});
+
+describe('vendor review API compatibility', () => {
+  test('keeps the legacy overall approval payload and response fields', async () => {
+    const headers = authenticateRequest();
+    db.query
+      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved', admin_comments: 'Legacy payload', previous_status: 'pending' }] });
+
+    const response = await request(app)
+      .put('/api/admin/vendors/20/verification')
+      .set(headers)
+      .send({ verification_status: 'approved', admin_comments: 'Legacy payload' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body.success).toBe(true);
+    expect(response.body.data.verification_status).toBe('approved');
+    expect(response.body.data.previous_status).toBeUndefined();
+    expect(db.query).toHaveBeenCalledTimes(4); // device check + existing route queries
+  });
+
+  test('accepts partially_approved through the existing overall-status endpoint', async () => {
+    const headers = authenticateRequest();
+    db.query
+      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'partially_approved', previous_status: 'approved' }] });
+
+    const response = await request(app)
+      .put('/api/admin/vendors/20/verification')
+      .set(headers)
+      .send({ status: 'partially_approved' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body.data.verification_status).toBe('partially_approved');
+  });
+
+  test('keeps item-review response shape and recalculates live-shop status', async () => {
+    const headers = authenticateRequest();
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] }) // BEGIN
+      .mockResolvedValueOnce({ rows: [{ vendor_id: 20 }] })
+      .mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] })
+      .mockResolvedValueOnce({ rows: [] }) // item update
+      .mockResolvedValueOnce({ rows: [{ total: 3, approved: 2 }] })
+      .mockResolvedValueOnce({ rows: [] }) // shop status update
+      .mockResolvedValueOnce({ rows: [] }); // COMMIT
+
+    const response = await request(app)
+      .put('/api/admin/documents/44/verification')
+      .set(headers)
+      .send({ status: 'rejected', admin_comments: 'Please replace this image' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toEqual({
+      success: true,
+      message: 'Document rejected successfully.',
+    });
+    expect(db.__mockClient.query.mock.calls[4][0]).toContain("verification_status = 'approved'");
+    expect(db.__mockClient.query.mock.calls[5][0]).toContain("'partially_approved'");
+    expect(db.query).toHaveBeenCalledTimes(1); // only the existing auth/device check
+  });
+
+  test('rejects invalid item status before opening a database transaction', async () => {
+    const headers = authenticateRequest();
+    const response = await request(app)
+      .put('/api/admin/documents/44/verification')
+      .set(headers)
+      .send({ status: 'partially_approved' });
+
+    expect(response.statusCode).toBe(400);
+    expect(db.pool.connect).not.toHaveBeenCalled();
+  });
+});

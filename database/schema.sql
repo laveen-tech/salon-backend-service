@@ -92,8 +92,8 @@ CREATE TABLE IF NOT EXISTS public.vendor_shop_details
     weekly_holiday character varying(10) COLLATE pg_catalog."default",
     no_of_seats integer NOT NULL DEFAULT 1,
     no_of_workers integer NOT NULL DEFAULT 1,
-    status character varying(20) COLLATE pg_catalog."default" DEFAULT 'pending'::character varying,
-    -- Options: pending, approved, rejected
+    verification_status character varying(20) COLLATE pg_catalog."default" DEFAULT 'pending'::character varying,
+    -- Options: pending, partially_approved, approved, rejected
     admin_comments text COLLATE pg_catalog."default",
     verified_at timestamp without time zone,
     verified_by integer,
@@ -115,7 +115,10 @@ CREATE TABLE IF NOT EXISTS public.vendor_shop_details
         REFERENCES public.users (user_id) MATCH SIMPLE
         ON UPDATE NO ACTION
         ON DELETE SET NULL,
-    CONSTRAINT check_status CHECK (status IN ('pending', 'approved', 'rejected'))
+    CONSTRAINT vendor_shop_details_verification_status_check
+        CHECK (verification_status IN ('pending', 'partially_approved', 'approved', 'rejected')),
+    CONSTRAINT vendor_shop_details_status_check
+        CHECK (status IN ('active', 'inactive'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_vendor_shops_user_id ON public.vendor_shop_details(user_id);
@@ -134,7 +137,7 @@ CREATE TABLE IF NOT EXISTS public.vendor_documents
     document_type character varying(50) COLLATE pg_catalog."default" NOT NULL,
     -- Options: shop_image, license, tax_certificate, id_proof, etc.
     is_primary boolean DEFAULT false,
-    status character varying(20) COLLATE pg_catalog."default" DEFAULT 'pending'::character varying,
+    verification_status character varying(20) COLLATE pg_catalog."default" DEFAULT 'pending'::character varying,
     admin_comments text COLLATE pg_catalog."default",
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
@@ -145,7 +148,10 @@ CREATE TABLE IF NOT EXISTS public.vendor_documents
         REFERENCES public.users (user_id) MATCH SIMPLE
         ON UPDATE CASCADE
         ON DELETE CASCADE,
-    CONSTRAINT check_document_status CHECK (status IN ('pending', 'approved', 'rejected'))
+    CONSTRAINT vendor_documents_verification_status_check
+        CHECK (verification_status IN ('pending', 'approved', 'rejected')),
+    CONSTRAINT vendor_documents_status_check
+        CHECK (status IN ('active', 'inactive'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_vendor_documents_vendor_id ON public.vendor_documents(vendor_id);
@@ -459,32 +465,5 @@ CREATE TRIGGER update_notifications_updated_at BEFORE UPDATE ON notifications
 
 CREATE TRIGGER update_vendor_metrics_updated_at BEFORE UPDATE ON vendor_metrics 
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
-
-COMMIT;
-
--- ============================================
--- SAMPLE DATA (Optional - for testing)
--- ============================================
-
-BEGIN;
-
--- Insert a SUPERADMIN (password: admin123)
-INSERT INTO users (phone_number, email, password_hash, user_type, phone_verified, created_by)
-VALUES 
-('9999999999', 'superadmin@admin.com', '$2a$10$YourHashedPasswordHere', 'SUPERADMIN', true, NULL);
-
--- Insert superadmin profile
-INSERT INTO user_profiles (user_id, name, is_current)
-VALUES (1, 'Super Admin', true);
-
--- Insert sample services
-INSERT INTO services_master (service_name, service_description, default_duration_minutes)
-VALUES 
-('Haircut', 'Professional haircut service', 30),
-('Hair Styling', 'Hair styling and treatment', 45),
-('Shaving', 'Clean shave service', 20),
-('Beard Trim', 'Beard trimming and styling', 15),
-('Facial', 'Facial treatment', 60),
-('Massage', 'Head and shoulder massage', 30);
 
 COMMIT;

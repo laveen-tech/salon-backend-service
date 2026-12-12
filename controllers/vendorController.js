@@ -3,6 +3,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const admin = require('../config/firebase');
+const { markShopPartiallyApprovedIfLive, removeVerificationItem } = require('../services/shopVerification');
 
 // ============================================
 // VENDOR PROFILE MANAGEMENT
@@ -2177,6 +2178,7 @@ const upload = multer({
 const uploadShopProfileImage = [
   upload.single('image'),
   async (req, res) => {
+    let client;
     try {
       const vendorId = req.user.userId;
 
@@ -2188,9 +2190,11 @@ const uploadShopProfileImage = [
       }
 
       const imageUrl = `/uploads/shops/${req.file.filename}`;
+      client = await db.pool.connect();
+      await client.query('BEGIN');
 
       // Deactivate old profile image
-      await db.query(
+      await client.query(
           `UPDATE vendor_documents 
          SET status = 'inactive', deleted_at = NOW()
          WHERE vendor_id = $1 
@@ -2200,7 +2204,7 @@ const uploadShopProfileImage = [
       );
 
       // Insert new profile image — starts as 'pending' until admin approves
-      const result = await db.query(
+      const result = await client.query(
           `INSERT INTO vendor_documents (
           vendor_id, document_url, document_type, is_primary,
           verification_status, created_at, updated_at
@@ -2208,6 +2212,8 @@ const uploadShopProfileImage = [
         RETURNING *`,
           [vendorId, imageUrl]
       );
+      await markShopPartiallyApprovedIfLive(vendorId, client);
+      await client.query('COMMIT');
 
       res.json({
         success: true,
@@ -2216,12 +2222,15 @@ const uploadShopProfileImage = [
       });
 
     } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('Upload profile image error:', error);
       res.status(500).json({
         success: false,
         message: 'Error uploading image.',
         error: error.message
       });
+    } finally {
+      client?.release();
     }
   }
 ];
@@ -2230,7 +2239,7 @@ const uploadShopProfileImage = [
 const uploadShopGalleryImages = [
   upload.array('images', 10),
   async (req, res) => {
-    const client = await db.pool.connect();
+    let client;
 
     try {
       const vendorId = req.user.userId;
@@ -2244,8 +2253,11 @@ const uploadShopGalleryImages = [
         });
       }
 
+      client = await db.pool.connect();
+      await client.query('BEGIN');
+
       // Check current gallery images count
-      const currentCount = await db.query(
+      const currentCount = await client.query(
           `SELECT COUNT(*) as count 
          FROM vendor_documents 
          WHERE vendor_id = $1 
@@ -2257,13 +2269,12 @@ const uploadShopGalleryImages = [
       const total = parseInt(currentCount.rows[0].count) + req.files.length;
 
       if (total > 10) {
+        await client.query('ROLLBACK');
         return res.status(400).json({
           success: false,
           message: `Maximum 10 gallery images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
         });
       }
-
-      await client.query('BEGIN');
 
       const uploadedImages = [];
 
@@ -2285,6 +2296,7 @@ const uploadShopGalleryImages = [
         uploadedImages.push(result.rows[0]);
       }
 
+      await markShopPartiallyApprovedIfLive(vendorId, client);
       await client.query('COMMIT');
 
       res.json({
@@ -2294,7 +2306,7 @@ const uploadShopGalleryImages = [
       });
 
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('Upload gallery images error:', error);
       res.status(500).json({
         success: false,
@@ -2302,7 +2314,7 @@ const uploadShopGalleryImages = [
         error: error.message
       });
     } finally {
-      client.release();
+      client?.release();
     }
   }
 ];
@@ -2358,13 +2370,10 @@ const deleteVendorImage = async (req, res) => {
       });
     }
 
-    // Soft delete
-    await db.query(
-        `UPDATE vendor_documents 
-       SET status = 'inactive', deleted_at = NOW()
-       WHERE document_id = $1`,
-        [document_id]
-    );
+    const removed = await removeVerificationItem(vendorId, document_id);
+    if (!removed) {
+      return res.status(404).json({ success: false, message: 'Image not found.' });
+    }
 
     // Optional: Delete physical file
     const filePath = path.join(__dirname, '..', image.rows[0].document_url);
@@ -2442,6 +2451,7 @@ const setPrimaryImage = async (req, res) => {
 const uploadVendorDocument = [
   upload.single('document'),   // ← matches Flutter's field name
   async (req, res) => {
+    let client;
     try {
       const vendorId = req.user.userId;
       const { document_type } = req.body;
@@ -2461,9 +2471,11 @@ const uploadVendorDocument = [
       }
 
       const documentUrl = `/uploads/shops/${req.file.filename}`;
+      client = await db.pool.connect();
+      await client.query('BEGIN');
 
       // Deactivate existing document of same type
-      await db.query(
+      await client.query(
           `UPDATE vendor_documents 
          SET status = 'inactive', deleted_at = NOW()
          WHERE vendor_id = $1 AND document_type = $2 AND status = 'active'`,
@@ -2471,7 +2483,7 @@ const uploadVendorDocument = [
       );
 
       // Insert new document
-      const result = await db.query(
+      const result = await client.query(
           `INSERT INTO vendor_documents (
           vendor_id, document_url, document_type, is_primary,
           verification_status, created_at, updated_at
@@ -2479,6 +2491,8 @@ const uploadVendorDocument = [
         RETURNING *`,
           [vendorId, documentUrl, document_type]
       );
+      await markShopPartiallyApprovedIfLive(vendorId, client);
+      await client.query('COMMIT');
 
       res.json({
         success: true,
@@ -2487,12 +2501,15 @@ const uploadVendorDocument = [
       });
 
     } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('Upload document error:', error);
       res.status(500).json({
         success: false,
         message: 'Error uploading document.',
         error: error.message
       });
+    } finally {
+      client?.release();
     }
   }
 ];
