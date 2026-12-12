@@ -2,6 +2,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../config/database');
 const admin = require('../config/firebase');
+const { normalizePhoneNumber, phoneLookupValues } = require('../config/phoneNumber');
 
 const JWT_SECRET = process.env.JWT_SECRET || '4uBCAsrlj0PS/960LL1vvSvJx0XrJputuuKvGUQCcQRtwCqtt8rYDRl3T0Fa19ruYghYFftKYD81WUfJ6MUxfg==';
 const JWT_EXPIRE = process.env.JWT_EXPIRE || '70d';
@@ -47,26 +48,27 @@ const sendForceLogoutPush = async (oldFcmToken) => {
 // ============================================
 const sendOTP = async (req, res) => {
   try {
-    const { phone_number } = req.body;
-
-    if (!phone_number) {
+    const rawPhoneNumber = req.body.phone_number;
+    if (!rawPhoneNumber) {
       return res.status(400).json({ success: false, message: 'Phone number is required.' });
     }
 
-    const phoneRegex = /^\+[1-9]\d{1,14}$/;
-    if (!phoneRegex.test(phone_number)) {
+    const phone_number = normalizePhoneNumber(rawPhoneNumber);
+    if (!phone_number) {
       return res.status(400).json({
         success: false,
         message: 'Invalid phone number format. Use E.164 format (e.g., +919876543210)',
       });
     }
 
-    const stripped_p = phone_number.replace(/^\+91/, '');
-    const e164_p = '+91' + stripped_p;
     const existingUser = await db.query(
-        'SELECT user_id, user_type, status FROM users WHERE phone_number = $1 OR phone_number = $2',
-        [phone_number, stripped_p === phone_number ? e164_p : stripped_p]
+        'SELECT user_id, user_type, status FROM users WHERE phone_number = ANY($1)',
+        [phoneLookupValues(phone_number)]
     );
+
+    if (existingUser.rows.length > 1) {
+      return res.status(409).json({ success: false, message: 'This phone number has conflicting legacy accounts. Contact support.' });
+    }
 
     let userExists = false, userType = null, userStatus = null;
     if (existingUser.rows.length > 0) {
@@ -111,9 +113,15 @@ const verifyOTP = async (req, res) => {
       device_id,  // B15
     } = req.body;
 
+    const canonicalPhone = normalizePhoneNumber(phone_number);
+    if (!canonicalPhone) {
+      return res.status(400).json({ success: false, message: 'Invalid phone number format.' });
+    }
+    const requestedRole = String(user_type || '').trim().toUpperCase();
+
     console.log('🔐 Verify OTP request:', {
       has_firebase_token: !!firebase_token,
-      phone_number,
+      phone_number: canonicalPhone,
       user_type,
       has_name: !!name,
       device_id: device_id || '(none)',
@@ -134,7 +142,7 @@ const verifyOTP = async (req, res) => {
 
     if (isBypassToken) {
       console.log('🔥 Bypass mode: skipping Firebase verification');
-      verifiedPhoneNumber = phone_number;
+      verifiedPhoneNumber = canonicalPhone;
       firebaseUid = `bypass_${Date.now()}`;
     } else {
       try {
@@ -142,7 +150,7 @@ const verifyOTP = async (req, res) => {
         const decodedToken = await admin.auth().verifyIdToken(firebase_token);
         verifiedPhoneNumber = decodedToken.phone_number;
         firebaseUid = decodedToken.uid;
-        if (verifiedPhoneNumber !== phone_number) {
+        if (normalizePhoneNumber(verifiedPhoneNumber) !== canonicalPhone) {
           return res.status(401).json({ success: false, message: 'Phone number mismatch with Firebase token.' });
         }
       } catch (firebaseError) {
@@ -159,9 +167,14 @@ const verifyOTP = async (req, res) => {
               up.fcm_token, up.device_id as stored_device_id
        FROM users u
        LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-       WHERE u.phone_number = $1`,
-        [phone_number]
+       WHERE u.phone_number = ANY($1)`,
+        [phoneLookupValues(canonicalPhone)]
     );
+
+    if (existingUser.rows.length > 1) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, message: 'This phone number has conflicting legacy accounts. Contact support.' });
+    }
 
     let userId, finalUserType, token, responseData;
 
@@ -171,6 +184,18 @@ const verifyOTP = async (req, res) => {
       const user = existingUser.rows[0];
       userId = user.user_id;
       finalUserType = user.user_type;
+
+      if (['CUSTOMER', 'VENDOR'].includes(finalUserType) && !requestedRole) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Account type is required to sign in.' });
+      }
+      if (['CUSTOMER', 'VENDOR'].includes(finalUserType) && requestedRole !== finalUserType) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          success: false,
+          message: `This phone number is registered as ${finalUserType.toLowerCase()}. Select the matching account type.`,
+        });
+      }
 
       if (user.status !== 'active') {
         await client.query('ROLLBACK');
@@ -250,6 +275,7 @@ const verifyOTP = async (req, res) => {
           onboarding_step: onboardingStep,
           onboarding_completed: onboardingCompleted,
           verification_status: verificationStatusInt,
+          shop_verification_status: verificationStatusStr,
         };
       }
 
@@ -305,7 +331,7 @@ const verifyOTP = async (req, res) => {
           `INSERT INTO users (phone_number, email, user_type, status, phone_verified, created_at)
          VALUES ($1, $2, $3, 'active', true, CURRENT_TIMESTAMP)
          RETURNING user_id, user_type, created_at`,
-          [phone_number, email, finalUserType]
+          [canonicalPhone, email, finalUserType]
       );
 
       userId = userResult.rows[0].user_id;
@@ -327,7 +353,7 @@ const verifyOTP = async (req, res) => {
       responseData = {
         user: {
           user_id: userId,
-          phone_number,
+          phone_number: canonicalPhone,
           email,
           name,
           city,
@@ -426,6 +452,7 @@ const getProfile = async (req, res) => {
         onboarding_completed: hasShop && hasServices,
         onboarding_step: onboardingStep,
         verification_status: verificationStatusInt,
+        shop_verification_status: verificationStatusStr,
       };
     }
 
@@ -523,15 +550,16 @@ const register = async (req, res) => {
   const client = await db.pool.connect();
   try {
     const { phone_number, email, password, name, user_type, city, state, gender } = req.body;
-    if (!phone_number || !password || !name) {
+    const canonicalPhone = normalizePhoneNumber(phone_number);
+    if (!canonicalPhone || !password || !name) {
       return res.status(400).json({ success: false, message: 'Phone number, password, and name are required.' });
     }
     const validUserTypes = ['CUSTOMER', 'VENDOR', 'ADMIN', 'SUPERADMIN'];
     const finalUserType = validUserTypes.includes(user_type) ? user_type : 'CUSTOMER';
     await client.query('BEGIN');
     const existingUser = await client.query(
-        'SELECT user_id FROM users WHERE phone_number = $1 OR email = $2',
-        [phone_number, email]
+        'SELECT user_id FROM users WHERE phone_number = ANY($1) OR email = $2',
+        [phoneLookupValues(canonicalPhone), email]
     );
     if (existingUser.rows.length > 0) {
       await client.query('ROLLBACK');
@@ -543,7 +571,7 @@ const register = async (req, res) => {
         `INSERT INTO users (phone_number, email, password_hash, user_type, status, created_at)
        VALUES ($1, $2, $3, $4, 'active', CURRENT_TIMESTAMP)
        RETURNING user_id, user_type`,
-        [phone_number, email, password_hash, finalUserType]
+        [canonicalPhone, email, password_hash, finalUserType]
     );
     const userId = userResult.rows[0].user_id;
     await client.query(
@@ -566,13 +594,17 @@ const register = async (req, res) => {
 const login = async (req, res) => {
   try {
     const { phone_number, password } = req.body;
-    if (!phone_number || !password) {
+    const canonicalPhone = normalizePhoneNumber(phone_number);
+    if (!canonicalPhone || !password) {
       return res.status(400).json({ success: false, message: 'Phone number and password are required.' });
     }
     const result = await db.query(
-        'SELECT user_id, password_hash, user_type, status FROM users WHERE phone_number = $1',
-        [phone_number]
+        'SELECT user_id, password_hash, user_type, status FROM users WHERE phone_number = ANY($1)',
+        [phoneLookupValues(canonicalPhone)]
     );
+    if (result.rows.length > 1) {
+      return res.status(409).json({ success: false, message: 'This phone number has conflicting legacy accounts. Contact support.' });
+    }
     if (result.rows.length === 0) {
       return res.status(401).json({ success: false, message: 'Invalid credentials.' });
     }
@@ -614,14 +646,19 @@ const checkUser = async (req, res) => {
       });
     }
 
-    // Normalize: handle both +91XXXXXXXXXX and XXXXXXXXXX formats
-    const stripped = phone_number.replace(/^\+91/, '');      // 9876543211
-    const e164    = '+91' + stripped;                        // +919876543211
+    const canonicalPhone = normalizePhoneNumber(phone_number);
+    if (!canonicalPhone) {
+      return res.status(400).json({ success: false, exists: false, message: 'Invalid phone number format.' });
+    }
 
     const result = await db.query(
-        'SELECT user_id, user_type, status FROM users WHERE phone_number = $1 OR phone_number = $2',
-        [phone_number, stripped === phone_number ? e164 : stripped]
+        'SELECT user_id, user_type, status FROM users WHERE phone_number = ANY($1)',
+        [phoneLookupValues(canonicalPhone)]
     );
+
+    if (result.rows.length > 1) {
+      return res.status(409).json({ success: false, exists: true, message: 'This phone number has conflicting legacy accounts. Contact support.' });
+    }
 
     if (result.rows.length === 0) {
       return res.status(404).json({

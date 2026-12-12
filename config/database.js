@@ -1,5 +1,6 @@
 const { Pool } = require('pg');
 require('dotenv').config();
+process.env.TZ = 'Asia/Kolkata';
 
 const pool = new Pool({
   host: process.env.DB_HOST || 'localhost',
@@ -10,6 +11,10 @@ const pool = new Pool({
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 2000,
+  // Date/time columns without timezone are salon wall-clock values in IST.
+  // Setting the session zone keeps CURRENT_DATE/TIME and timestamp writes
+  // consistent without changing the existing database column types.
+  options: '-c timezone=Asia/Kolkata',
 });
 
 // Test database connection

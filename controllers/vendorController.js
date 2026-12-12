@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const admin = require('../config/firebase');
 const { markShopPartiallyApprovedIfLive, removeVerificationItem } = require('../services/shopVerification');
+const { getISTDateString, addDaysToDateString, getISTDateParts } = require('../config/istDateTime');
 
 // ============================================
 // VENDOR PROFILE MANAGEMENT
@@ -1315,7 +1316,8 @@ const completeBooking = async (req, res) => {
     const { actual_amount } = req.body;
 
     const booking = await db.query(
-        `SELECT booking_id, user_id, booking_status, total_amount, booking_date, booking_time
+        `SELECT booking_id, user_id, booking_status, total_amount, booking_date, booking_time,
+                ((booking_date + booking_time) AT TIME ZONE 'Asia/Kolkata') AS booking_start_at
        FROM bookings
        WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
         [bookingId, vendorId]
@@ -1325,7 +1327,7 @@ const completeBooking = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
 
-    const { booking_status, user_id: customerId, total_amount, booking_date, booking_time } = booking.rows[0];
+    const { booking_status, user_id: customerId, total_amount, booking_start_at } = booking.rows[0];
 
     if (booking_status !== 'confirmed') {
       return res.status(400).json({
@@ -1335,14 +1337,7 @@ const completeBooking = async (req, res) => {
     }
 
     // BUG 30: Prevent completing booking before its start time
-    const now = new Date();
-    const bookingStart = new Date(
-      (booking_date instanceof Date
-        ? booking_date.toISOString().split('T')[0]
-        : String(booking_date).split('T')[0])
-      + 'T' + booking_time
-    );
-    if (now < bookingStart) {
+    if (Date.now() < new Date(booking_start_at).getTime()) {
       return res.status(400).json({
         success: false,
         message: 'Cannot complete booking before its start time.'
@@ -2912,13 +2907,10 @@ const blockTime = async (req, res) => {
     }
 
     // Validate date is within next 8 days
-    const inputDate = new Date(date);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const maxDate = new Date(today);
-    maxDate.setDate(today.getDate() + 7);
+    const today = getISTDateString();
+    const maxDate = addDaysToDateString(today, 7);
 
-    if (inputDate < today || inputDate > maxDate) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > maxDate) {
       return res.status(400).json({
         success: false,
         message: 'Date must be between today and the next 7 days.',
@@ -3116,10 +3108,8 @@ const getBlockedTimes = async (req, res) => {
     const vendorId = req.user.userId;
     const { date } = req.query;
 
-    const today   = new Date();
-    today.setHours(0, 0, 0, 0);
-    const maxDate = new Date(today);
-    maxDate.setDate(today.getDate() + 7);
+    const today = getISTDateString();
+    const maxDate = addDaysToDateString(today, 7);
 
     // Partial-day blocks
     const closures = await db.query(
@@ -3259,9 +3249,11 @@ const getAvailableSlots = async (req, res) => {
     }
 
     // 3. Check weekly holiday
-    const inputDate  = new Date(`${date}T00:00:00`);
+    const dateParts = getISTDateParts(date);
+    if (!dateParts) return res.status(400).json({ success: false, message: 'date must use YYYY-MM-DD format.' });
+    const inputDate = new Date(Date.UTC(dateParts.year, dateParts.month, dateParts.day));
     const dayNames   = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-    const dayName    = dayNames[inputDate.getDay()];
+    const dayName    = dayNames[inputDate.getUTCDay()];
 
     if (shop.weekly_holiday && shop.weekly_holiday.toLowerCase() === dayName.toLowerCase()) {
       return res.json({
