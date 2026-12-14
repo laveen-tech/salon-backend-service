@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const morgan = require('morgan');
 require('dotenv').config();
+const { usesSupabase } = require('./services/shopImageStorage');
 
 const app = express();
 
@@ -59,6 +60,6 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📱 Environment: ${process.env.NODE_ENV || 'development'}`);
+  console.log('[storage] upload mode', { mode: usesSupabase() ? 'supabase' : 'disk' });
 });
-console.log("JWT_SECRET:", process.env.JWT_SECRET);
 module.exports = app;

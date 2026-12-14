@@ -1,6 +1,10 @@
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
 const multer = require('multer');
+const {
+  usesSupabase, photoUpload, writePhoto, discardPhotos,
+  documentUpload, writeDocument, readableDocument, discardDocuments
+} = require('../services/shopImageStorage');
 const path = require('path');
 const fs = require('fs');
 const {
@@ -602,7 +606,7 @@ const getVendorById = async (req, res) => {
       success: true,
       data: {
         ...vendorResult.rows[0],
-        documents: documentsResult.rows,
+        documents: await Promise.all(documentsResult.rows.map(readableDocument)),
         services: servicesResult.rows
       }
     });
@@ -1162,9 +1166,11 @@ const updateVendorShop = async (req, res) => {
 // ============================================
 
 const uploadShopProfileImage = [
-  upload.single('image'),
+  photoUpload(upload.single('image')),
   async (req, res) => {
     let client;
+    const pendingKeys = [];
+    let commitAttempted = false;
     try {
       const { id } = req.params;
       
@@ -1178,7 +1184,7 @@ const uploadShopProfileImage = [
         });
       }
       
-      const imageUrl = `/uploads/shops/${req.file.filename}`;
+      const imageUrl = await writePhoto(req.file, id, pendingKeys);
       
       client = await db.pool.connect();
       await client.query('BEGIN');
@@ -1212,6 +1218,7 @@ const uploadShopProfileImage = [
       `, [id, imageUrl]);
 
       await markShopPartiallyApprovedIfLive(id, client);
+      commitAttempted = true;
       await client.query('COMMIT');
       
       console.log('✅ Profile image uploaded successfully');
@@ -1231,13 +1238,18 @@ const uploadShopProfileImage = [
       });
     } finally {
       client?.release();
+      // A lost COMMIT response can still mean the database saved the URLs.
+      if (!commitAttempted) await discardPhotos(pendingKeys);
     }
   }
 ];
 
 const uploadShopGalleryImages = [
-  upload.array('images', 10),
+  photoUpload(upload.array('images', 10), true),
   async (req, res) => {
+    let client;
+    const pendingKeys = [];
+    let commitAttempted = false;
     try {
       const { id } = req.params;
       
@@ -1251,19 +1263,27 @@ const uploadShopGalleryImages = [
         });
       }
       
-      const shop = await db.query(
-        'SELECT shop_id FROM vendor_shop_details WHERE user_id = $1',
+      const imageUrls = [];
+      for (const file of req.files) {
+        imageUrls.push(await writePhoto(file, id, pendingKeys));
+      }
+
+      client = await db.pool.connect();
+      await client.query('BEGIN');
+      const shop = await client.query(
+        'SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE',
         [id]
       );
       
       if (shop.rows.length === 0) {
+        await client.query('ROLLBACK');
         return res.status(404).json({
           success: false,
           message: 'Shop not found for this vendor'
         });
       }
       
-      const currentCount = await db.query(`
+      const currentCount = await client.query(`
         SELECT COUNT(*) as count 
         FROM vendor_documents 
         WHERE vendor_id = $1 
@@ -1274,42 +1294,49 @@ const uploadShopGalleryImages = [
       const total = parseInt(currentCount.rows[0].count) + req.files.length;
       
       if (total > 10) {
+        await client.query('ROLLBACK');
         return res.status(400).json({
           success: false,
           message: `Maximum 10 gallery images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
         });
       }
       
-      const insertPromises = req.files.map((file, index) => {
-        const imageUrl = `/uploads/shops/${file.filename}`;
+      const results = [];
+      for (const [index, imageUrl] of imageUrls.entries()) {
         const isPrimary = index === 0 && currentCount.rows[0].count === '0';
         
-        return db.query(`
+        const result = await client.query(`
           INSERT INTO vendor_documents (
             vendor_id, document_url, document_type, is_primary,
             verification_status, created_at, updated_at
           ) VALUES ($1, $2, 'shop_gallery_image', $3, 'pending', NOW(), NOW())
           RETURNING *
         `, [id, imageUrl, isPrimary]);
-      });
-      
-      const results = await Promise.all(insertPromises);
-      await markShopPartiallyApprovedIfLive(id);
+        results.push(result.rows[0]);
+      }
+      await markShopPartiallyApprovedIfLive(id, client);
+      commitAttempted = true;
+      await client.query('COMMIT');
       
       console.log(`✅ ${req.files.length} gallery image(s) uploaded successfully`);
       
       res.json({
         success: true,
         message: `${req.files.length} image(s) uploaded successfully`,
-        data: results.map(r => r.rows[0])
+        data: results
       });
       
     } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('❌ Error uploading gallery images:', error);
       res.status(500).json({
         success: false,
         message: error.message
       });
+    } finally {
+      client?.release();
+      // A lost COMMIT response can still mean the database saved the URLs.
+      if (!commitAttempted) await discardPhotos(pendingKeys);
     }
   }
 ];
@@ -1338,8 +1365,11 @@ const deleteShopImage = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Image not found' });
     }
     
-    const filePath = path.join(__dirname, '..', image.rows[0].document_url);
-    if (fs.existsSync(filePath)) {
+    const imageUrl = image.rows[0].document_url;
+    const filePath = /^\/uploads\/shops\/[^/\\]+$/.test(imageUrl)
+      ? path.join(__dirname, '..', imageUrl)
+      : null;
+    if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
       console.log('🗑️ Physical file deleted:', filePath);
     }
@@ -1432,7 +1462,7 @@ const getVendorDocuments = async (req, res) => {
     
     res.json({
       success: true,
-      data: documents.rows
+      data: await Promise.all(documents.rows.map(readableDocument))
     });
     
   } catch (error) {
@@ -1445,8 +1475,11 @@ const getVendorDocuments = async (req, res) => {
 };
 
 const uploadVendorDocument = [
-  upload.single('document'),
+  documentUpload(upload.single('document')),
   async (req, res) => {
+    let client;
+    const pendingKeys = [];
+    let commitAttempted = false;
     try {
       const { id } = req.params;
       const { document_type } = req.body;
@@ -1467,44 +1500,60 @@ const uploadVendorDocument = [
         });
       }
       
-      const documentUrl = `/uploads/shops/${req.file.filename}`;
+      if (usesSupabase() && ['shop_profile_image', 'shop_gallery_image'].includes(document_type)) {
+        return res.status(400).json({ success: false, message: 'Use the shop image upload endpoint.' });
+      }
+      const documentUrl = await writeDocument(req.file, id, pendingKeys);
+      const preview = await readableDocument({ document_url: documentUrl });
       
-      const result = await db.query(`
+      if (usesSupabase()) {
+        client = await db.pool.connect();
+        await client.query('BEGIN');
+      }
+      const result = await (client || db).query(`
         INSERT INTO vendor_documents (
           vendor_id, document_url, document_type, 
           verification_status, created_at, updated_at
         ) VALUES ($1, $2, $3, 'pending', NOW(), NOW())
         RETURNING *
       `, [id, documentUrl, document_type]);
-      await markShopPartiallyApprovedIfLive(id);
+      await markShopPartiallyApprovedIfLive(id, client);
+      if (client) {
+        commitAttempted = true;
+        await client.query('COMMIT');
+      }
       
       console.log('✅ Document uploaded successfully');
       
       res.json({
         success: true,
         message: 'Document uploaded successfully',
-        data: result.rows[0]
+        data: { ...result.rows[0], document_url: preview.document_url }
       });
       
     } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('❌ Error uploading document:', error);
       res.status(500).json({
         success: false,
         message: error.message
       });
+    } finally {
+      client?.release();
+      if (!commitAttempted) await discardDocuments(pendingKeys);
     }
   }
 ];
 
 const deleteVendorDocument = async (req, res) => {
   try {
-    const { id } = req.params;
+    const { documentId } = req.params;
     
-    console.log('🗑️ Delete document request:', id);
+    console.log('🗑️ Delete document request:', documentId);
     
     const doc = await db.query(
       'SELECT * FROM vendor_documents WHERE document_id = $1',
-      [id]
+      [documentId]
     );
     
     if (doc.rows.length === 0) {
@@ -1514,7 +1563,7 @@ const deleteVendorDocument = async (req, res) => {
       });
     }
     
-    const removed = await removeVerificationItem(doc.rows[0].vendor_id, id);
+    const removed = await removeVerificationItem(doc.rows[0].vendor_id, documentId);
     if (!removed) {
       return res.status(404).json({ success: false, message: 'Document not found' });
     }
