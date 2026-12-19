@@ -42,11 +42,17 @@ test('customer POST rejects duration overlapping break before insert', async () 
 });
 
 test('vendor acceptance rechecks break timing for pending booking', async () => {
-  db.query.mockResolvedValueOnce({rows:[{...shop, booking_id:42, user_id:7, booking_status:'pending', booking_time:'12:30', total_duration:60}]});
+  db.pool.connect.mockResolvedValue(db.__mockClient);
+  db.__mockClient.query.mockImplementation(async sql => {
+    if (sql.includes('FROM bookings') && sql.includes('FOR UPDATE')) return { rows: [{
+      booking_id:42, user_id:7, booking_date:'2026-12-20', booking_status:'pending', booking_time:'12:30', total_duration:60
+    }] };
+    return { rows: sql.includes('AS reservations') ? [shop] : [] };
+  });
   const reply=res();
   await acceptBooking({user:{userId:20}, params:{bookingId:42}}, reply);
   expect(reply.status).toHaveBeenCalledWith(400);
-  expect(db.query.mock.calls.some(([sql]) => sql.includes('UPDATE bookings'))).toBe(false);
+  expect(db.__mockClient.query.mock.calls.some(([sql]) => sql.includes('UPDATE bookings'))).toBe(false);
 });
 
 test('offline POST rejects break overlap before insert', async () => {

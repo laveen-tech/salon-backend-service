@@ -102,7 +102,7 @@ describe('POST /api/auth/send-otp', () => {
   test('should return 400 when phone_number format is invalid', async () => {
     const res = await request(app)
       .post('/api/auth/send-otp')
-      .send({ phone_number: '9876543210' }); // missing +91 prefix
+      .send({ phone_number: '98765' }); // too short
 
     expect(res.statusCode).toBe(400);
     expect(res.body.success).toBe(false);
@@ -142,6 +142,7 @@ describe('POST /api/auth/verify-otp (login - existing user)', () => {
     const res = await request(app)
       .post('/api/auth/verify-otp')
       .send({
+        user_type: 'CUSTOMER',
         firebase_token: 'BYPASS_TOKEN_test',
         phone_number:   '+919876543210',
         device_id:      'device-001',

@@ -1,3 +1,4 @@
+const { reservationError } = require('../services/slotService');
 const { getISTDateString, getISTDateParts } = require('../config/istDateTime');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
@@ -2595,7 +2596,12 @@ const getBookingById = async (req, res) => {
 };
 
 const createBooking = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  try {
+    client = await db.pool.connect();
+  } catch {
+    return res.status(503).json({ success: false, message: 'Service temporarily unavailable.' });
+  }
   
   try {
     await client.query('BEGIN');
@@ -2680,18 +2686,27 @@ const createBooking = async (req, res) => {
       0
     );
     
+    const start = bookingData.services[0].start_time;
+    const duration = bookingData.services.reduce((sum, item) => sum + Number(item.duration_minutes), 0);
+    const conflict = await reservationError(client, bookingData.vendor_id, bookingData.booking_date, start, duration);
+    if (conflict) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: conflict });
+    }
+
     const bookingInsertQuery = `
       INSERT INTO bookings (
         user_id,
         vendor_id,
         booking_date,
+        booking_time,
         total_amount,
         payment_method,
         payment_status,
         booking_status,
         created_at,
         updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
       RETURNING *
     `;
     
@@ -2699,6 +2714,7 @@ const createBooking = async (req, res) => {
       bookingData.customer_id,
       bookingData.vendor_id,
       bookingData.booking_date,
+      start,
       totalPrice,
       bookingData.payment_method || 'cash',
       bookingData.payment_status || 'pending',
@@ -2756,6 +2772,7 @@ const createBooking = async (req, res) => {
 };
 
 const updateBookingStatus = async (req, res) => {
+  let client;
   try {
     const { id } = req.params;
     const { booking_status, payment_status } = req.body;
@@ -2826,7 +2843,29 @@ const updateBookingStatus = async (req, res) => {
       RETURNING *
     `;
     
-    const result = await db.query(query, values);
+    let result;
+    if (booking_status === 'confirmed' || (booking_status === 'completed' &&
+        existingBooking.rows[0].booking_status !== 'confirmed')) {
+      client = await db.pool.connect();
+      await client.query('BEGIN');
+      const { rows: [current] } = await client.query(
+        `SELECT vendor_id, booking_date, booking_time, booking_status,
+         (SELECT COALESCE(SUM(duration_minutes),30) FROM booking_services
+           WHERE booking_id=b.booking_id AND status='active') AS duration
+         FROM bookings b WHERE booking_id=$1 AND status='active' FOR UPDATE`, [id]);
+      const conflict = !current || current.booking_status === 'cancelled'
+        ? 'Booking no longer available.'
+        : await reservationError(client, current.vendor_id, current.booking_date,
+            current.booking_time, current.duration, id);
+      if (conflict) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: conflict });
+      }
+      result = await client.query(query, values);
+      await client.query('COMMIT');
+    } else {
+      result = await db.query(query, values);
+    }
     
     console.log('✅ Booking status updated successfully');
     
@@ -2837,11 +2876,14 @@ const updateBookingStatus = async (req, res) => {
     });
     
   } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('❌ Error updating booking status:', error);
     res.status(500).json({
       success: false,
       message: error.message
     });
+  } finally {
+    client?.release();
   }
 };
 

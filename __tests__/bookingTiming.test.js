@@ -8,11 +8,13 @@ const response = () => {
 const request = { user: { userId: 20 }, params: { bookingId: 42 }, body: {} };
 
 test('vendor can accept an owned pending booking', async () => {
-  db.query.mockImplementation(async (sql, params) => {
+  db.pool.connect.mockResolvedValue(db.__mockClient);
+  db.__mockClient.query.mockImplementation(async (sql, params) => {
     if (sql.includes('SELECT booking_id, user_id, booking_status')) {
       expect(params).toEqual([42, 20]);
-      return { rows: [{ booking_id: 42, user_id: 7, booking_status: 'pending', booking_time: '10:00', total_duration: 30, open_time: '09:00', close_time: '21:00' }] };
+      return { rows: [{ booking_id: 42, user_id: 7, booking_status: 'pending', booking_date: '2026-12-25', booking_time: '10:00', total_duration: 30, open_time: '09:00', close_time: '21:00' }] };
     }
+    if (sql.includes('AS reservations')) return { rows: [{ open_time: '09:00', close_time: '21:00' }] };
     if (sql.includes('UPDATE bookings')) {
       return { rows: [{ booking_id: 42, user_id: 7, vendor_id: 20, booking_status: 'confirmed' }] };
     }

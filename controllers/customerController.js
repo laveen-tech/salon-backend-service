@@ -408,7 +408,7 @@ const getShopDetails = async (req, res) => {
 };
 
 // Get available time slots for booking
-const { getAvailableSlots: _getSlots, shopTimingError } = require('../services/slotService');
+const { getAvailableSlots: _getSlots, reservationError } = require('../services/slotService');
 
 const getAvailableSlots = async (req, res) => {
   try {
@@ -609,7 +609,12 @@ const getAvailableSlots = async (req, res) => {
 // ============================================
 
 const createBooking = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  try {
+    client = await db.pool.connect();
+  } catch {
+    return res.status(503).json({ success: false, message: 'Service temporarily unavailable.' });
+  }
   try {
     const customerId = req.user.userId;
     const {
@@ -670,6 +675,30 @@ const createBooking = async (req, res) => {
     // ── Rest of the existing createBooking logic continues unchanged ───────
     await client.query('BEGIN');
 
+    const requestId = req.body.request_id;
+    if (requestId != null) {
+      if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,64}$/.test(requestId)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Invalid booking request ID.' });
+      }
+      const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify(
+        [vendorIdInt, booking_date, timeSlot, serviceIdsList, payment_method || 'cash', notes || '']
+      )).digest('hex');
+      const claim = await client.query(
+        'INSERT INTO booking_requests (user_id, request_id, fingerprint) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING request_id',
+        [customerId, requestId, fingerprint]
+      );
+      if (!claim.rows.length) {
+        const { rows: [saved] } = await client.query(
+          'SELECT fingerprint, response FROM booking_requests WHERE user_id=$1 AND request_id=$2',
+          [customerId, requestId]
+        );
+        await client.query('ROLLBACK');
+        if (saved?.fingerprint === fingerprint && saved.response) return res.status(201).json(saved.response);
+        return res.status(409).json({ success: false, message: 'Request ID already used for a different booking.' });
+      }
+    }
+
     const vendorCheck = await client.query(
         `SELECT user_id FROM users WHERE user_id = $1 AND user_type = 'VENDOR' AND status = 'active'`,
         [vendorIdInt]
@@ -717,28 +746,7 @@ const createBooking = async (req, res) => {
       serviceDetails.push(service);
     }
 
-    // Slot conflict check (existing logic)
-    const existingBookings = await client.query(
-        `SELECT COUNT(*) 
-       FROM bookings
-       WHERE vendor_id = $1 
-         AND booking_date = $2 
-         AND booking_time = $3
-         AND booking_status IN ('confirmed', 'completed')
-         AND status = 'active'`,
-        [vendorIdInt, booking_date, timeSlot]
-    );
-    if (parseInt(existingBookings.rows[0].count, 10) >= shopDetails.rows[0].no_of_seats) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, message: 'Selected time slot is not available.' });
-    }
-
-    // Validate the full service duration against current shop hours and break.
-    const shopHours = await client.query(
-        'SELECT open_time, close_time, break_start_time, break_end_time FROM vendor_shop_details WHERE user_id = $1',
-        [vendorIdInt]
-    );
-    const timingError = shopTimingError(shopHours.rows[0] || {}, timeSlot, totalDuration);
+    const timingError = await reservationError(client, vendorIdInt, booking_date, timeSlot, totalDuration);
     if (timingError) {
       await client.query('ROLLBACK');
       return res.status(400).json({ success: false, message: timingError });
@@ -776,20 +784,8 @@ const createBooking = async (req, res) => {
       currentStartTime = endTime;
     }
 
-    await client.query('COMMIT');
-
-    // 🔔 Notify vendor — fire-and-forget so the customer response isn't delayed
-    _notifyVendorNewBooking({
-      vendorId:       vendorIdInt,
-      bookingId,
-      customerId,
-      serviceDetails,
-      timeSlot,
-      bookingDate:    booking_date,
-    });
-
     // Fetch full booking for response
-    const bookingData = await db.query(
+    const bookingData = await client.query(
         `SELECT 
         b.booking_id, b.user_id AS customer_id, b.vendor_id, vsd.shop_id,
         TO_CHAR(b.booking_date, 'YYYY-MM-DD') AS booking_date,
@@ -808,7 +804,7 @@ const createBooking = async (req, res) => {
         [totalDuration, bookingId]
     );
 
-    return res.status(201).json({
+    const response = {
       success: true,
       message: 'Booking created successfully.',
       data: {
@@ -820,7 +816,24 @@ const createBooking = async (req, res) => {
           duration:     Number(s.default_duration_minutes),
         })),
       },
+    };
+    if (requestId != null) {
+      await client.query('UPDATE booking_requests SET response=$3 WHERE user_id=$1 AND request_id=$2',
+        [customerId, requestId, response]);
+    }
+    await client.query('COMMIT');
+
+    // 🔔 Notify vendor — fire-and-forget so the customer response isn't delayed
+    _notifyVendorNewBooking({
+      vendorId:       vendorIdInt,
+      bookingId,
+      customerId,
+      serviceDetails,
+      timeSlot,
+      bookingDate:    booking_date,
     });
+
+    return res.status(201).json(response);
 
   } catch (error) {
     await client.query('ROLLBACK');

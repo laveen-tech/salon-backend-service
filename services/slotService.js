@@ -290,4 +290,64 @@ async function getAvailableSlots(shopId, date) {
     };
 }
 
-module.exports = { getAvailableSlots, shopTimingError, overlaps, SLOT_INTERVAL };
+
+// Call inside the writer's transaction. A separate statement after this lock
+// sees the latest committed bookings under PostgreSQL READ COMMITTED.
+async function lockDay(client, vendorId, date) {
+    await client.query(
+        "SELECT pg_advisory_xact_lock($1::int, $2::date - DATE '2000-01-01')",
+        [vendorId, date]
+    );
+}
+
+async function reservationError(client, vendorId, date, time, duration, excludeId = null) {
+    if (!/^([01]?\d|2[0-3]):[0-5]\d(:00)?$/.test(time)) return 'Invalid booking time.';
+    await lockDay(client, vendorId, date);
+    const { rows: [shop] } = await client.query(`
+        SELECT open_time, close_time, break_start_time, break_end_time, no_of_seats,
+          lower(trim(weekly_holiday)) = lower(to_char($2::date, 'FMDay')) AS weekly_off,
+          EXISTS (SELECT 1 FROM vendor_holidays WHERE vendor_id=$1
+            AND holiday_date=$2 AND status='active') AS holiday,
+          ARRAY(SELECT reason FROM vendor_early_closures WHERE vendor_id=$1
+            AND closure_date=$2 AND status='active') AS blocks,
+          (SELECT json_agg(t) FROM (
+            SELECT b.booking_time, COALESCE(SUM(bs.duration_minutes),30) AS duration
+            FROM bookings b LEFT JOIN booking_services bs
+              ON bs.booking_id=b.booking_id AND bs.status='active'
+            WHERE b.vendor_id=$1 AND b.booking_date=$2 AND b.status='active'
+              AND b.booking_status IN ('pending','confirmed','completed')
+              AND ($3::bigint IS NULL OR b.booking_id <> $3)
+            GROUP BY b.booking_id, b.booking_time
+          ) t) AS reservations
+        FROM vendor_shop_details WHERE user_id=$1 AND status='active'
+    `, [vendorId, date, excludeId]);
+    if (!shop || shop.weekly_off || shop.holiday) return 'Shop is closed on this date.';
+    const error = shopTimingError(shop, time, duration);
+    if (error) return error;
+    const start = toMins(time);
+    const end = start + Number(duration);
+    for (const reason of shop.blocks || []) {
+        const range = /Block:\s*(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/.exec(reason);
+        if (range && overlaps(start, end, toMins(range[1]), toMins(range[2]))) {
+            return 'Selected time overlaps a blocked slot.';
+        }
+    }
+    // Count peak simultaneous occupancy, not the sum of adjacent appointments.
+    const events = [];
+    for (const booking of shop.reservations || []) {
+        const from = toMins(booking.booking_time);
+        const until = from + Number(booking.duration);
+        if (overlaps(start, end, from, until)) {
+            events.push([Math.max(start, from), 1], [until, -1]);
+        }
+    }
+    events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let occupied = 0;
+    for (const [, change] of events) {
+        occupied += change;
+        if (occupied >= (shop.no_of_seats || 1)) return 'Selected time slot is not available.';
+    }
+    return null;
+}
+
+module.exports = { getAvailableSlots, shopTimingError, overlaps, SLOT_INTERVAL, reservationError, lockDay };

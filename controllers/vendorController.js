@@ -1,4 +1,4 @@
-const { shopTimingError, overlaps, SLOT_INTERVAL } = require('../services/slotService');
+const { reservationError, lockDay, overlaps, SLOT_INTERVAL } = require('../services/slotService');
 const db = require('../config/database');
 const multer = require('multer');
 const {
@@ -1160,30 +1160,31 @@ const getBookingDetails = async (req, res) => {
 // ACCEPT BOOKING
 // ─────────────────────────────────────────────────────────────────────────────
 const acceptBooking = async (req, res) => {
+  let client;
   try {
+    client = await db.pool.connect();
+    await client.query('BEGIN');
     const vendorId = req.user.userId;
     const { bookingId } = req.params;
 
-    const booking = await db.query(
-        `SELECT booking_id, user_id, booking_status, booking_time,
+    const booking = await client.query(
+        `SELECT booking_id, user_id, booking_status, booking_date, booking_time,
               COALESCE((SELECT SUM(duration_minutes) FROM booking_services
-                        WHERE booking_id = bookings.booking_id AND status = 'active'), 30)::int AS total_duration,
-              (SELECT open_time FROM vendor_shop_details WHERE user_id = $2) AS open_time,
-              (SELECT close_time FROM vendor_shop_details WHERE user_id = $2) AS close_time,
-              (SELECT break_start_time FROM vendor_shop_details WHERE user_id = $2) AS break_start_time,
-              (SELECT break_end_time FROM vendor_shop_details WHERE user_id = $2) AS break_end_time
+                        WHERE booking_id = bookings.booking_id AND status = 'active'), 30)::int AS total_duration
        FROM bookings
-       WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
+       WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active' FOR UPDATE`,
         [bookingId, vendorId]
     );
 
     if (!booking.rows.length) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
 
     const { booking_status, user_id: customerId } = booking.rows[0];
 
     if (booking_status !== 'pending' && booking_status !== 'confirmed') {
+      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
         message: `Cannot accept booking with status: ${booking_status}`,
@@ -1192,12 +1193,13 @@ const acceptBooking = async (req, res) => {
 
     if (booking_status === 'pending') {
       const item = booking.rows[0];
-      const timingError = shopTimingError(item, item.booking_time, item.total_duration);
+      const timingError = await reservationError(client, vendorId, item.booking_date, item.booking_time, item.total_duration, bookingId);
+      if (timingError) await client.query('ROLLBACK');
       if (timingError) return res.status(400).json({ success: false, message: timingError });
     }
 
     // FIX: removed vendor_notes — column does not exist in bookings table
-    const result = await db.query(
+    const result = await client.query(
         `UPDATE bookings
        SET booking_status = 'confirmed',
            updated_at = NOW()
@@ -1206,12 +1208,13 @@ const acceptBooking = async (req, res) => {
         [bookingId]
     );
 
-    const shopRow = await db.query(
+    const shopRow = await client.query(
         `SELECT shop_name FROM vendor_shop_details WHERE user_id = $1`,
         [vendorId]
     );
     const shopName = shopRow.rows[0]?.shop_name;
 
+    await client.query('COMMIT');
     _notifyCustomerBookingUpdate({
       customerId,
       bookingId,
@@ -1225,12 +1228,15 @@ const acceptBooking = async (req, res) => {
       data: result.rows[0],
     });
   } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Accept booking error:', error);
     res.status(500).json({
       success: false,
       message: 'Error accepting booking.',
       error: error.message,
     });
+  } finally {
+    client?.release();
   }
 };
 
@@ -1817,7 +1823,12 @@ const markNoShow = async (req, res) => {
 
 // Create offline booking (walk-in customer)
 const createOfflineBooking = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  try {
+    client = await db.pool.connect();
+  } catch {
+    return res.status(503).json({ success: false, message: 'Service temporarily unavailable.' });
+  }
 
   try {
     const vendorId = req.user.userId;
@@ -1873,11 +1884,7 @@ const createOfflineBooking = async (req, res) => {
       totalDuration += parseInt(serviceCheck.rows[0].default_duration_minutes);
     }
 
-    const shopHours = await client.query(
-      'SELECT open_time, close_time, break_start_time, break_end_time FROM vendor_shop_details WHERE user_id = $1',
-      [vendorId]
-    );
-    const timingError = shopTimingError(shopHours.rows[0] || {}, booking_time, totalDuration);
+    const timingError = await reservationError(client, vendorId, booking_date, booking_time, totalDuration);
     if (timingError) {
       await client.query('ROLLBACK');
       return res.status(400).json({ success: false, message: timingError });
@@ -1925,16 +1932,7 @@ const createOfflineBooking = async (req, res) => {
     const booking = bookingResult.rows[0];
 
     // Add booking services
-    // Normalise booking_time to HH:MM:SS before the loop
-    const normalizeTime = (t) => {
-      if (!t) return t;
-      const parts = t.split(':');
-      if (parts.length === 2) return `${parts[0]}:${parts[1]}:00`;
-      return t;
-    };
-    const normalizedTime = normalizeTime(booking_time);
-
-// Add booking services
+    let serviceStart = booking_time;
     for (const service of services) {
       const serviceData = await client.query(
           `SELECT vs.price, sm.service_name, sm.default_duration_minutes
@@ -1944,7 +1942,10 @@ const createOfflineBooking = async (req, res) => {
           [service.vendor_service_id]
       );
 
-      if (serviceData.rows.length === 0) continue;
+      if (!serviceData.rows.length) throw new Error('Service unavailable during booking');
+      const [hour, minute] = serviceStart.split(':').map(Number);
+      const end = hour * 60 + minute + Number(serviceData.rows[0].default_duration_minutes);
+      const serviceEnd = String(Math.floor(end / 60)).padStart(2, '0') + ':' + String(end % 60).padStart(2, '0');
 
       await client.query(
           `INSERT INTO booking_services (
@@ -1963,10 +1964,11 @@ const createOfflineBooking = async (req, res) => {
             serviceData.rows[0].service_name,                 // $3
             serviceData.rows[0].price,                        // $4
             serviceData.rows[0].default_duration_minutes,     // $5
-            normalizedTime,                                   // $6 start_time
-            normalizedTime,                                   // $7 end_time
+            serviceStart,
+            serviceEnd,
           ]
       );
+      serviceStart = serviceEnd;
     }
 
     // Update vendor metrics
@@ -2955,7 +2957,12 @@ const getServiceMasters = async (req, res) => {
  * Returns: { success, data: { block_id, conflicting_bookings } }
  */
 const blockTime = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  try {
+    client = await db.pool.connect();
+  } catch {
+    return res.status(503).json({ success: false, message: 'Service temporarily unavailable.' });
+  }
   try {
     const vendorId = req.user.userId;
     const { date, start_time, end_time, block_full_day } = req.body;
@@ -2984,6 +2991,7 @@ const blockTime = async (req, res) => {
 
     await client.query('BEGIN');
 
+    await lockDay(client, vendorId, date);
     // ── STEP 1: Count conflicting bookings BEFORE inserting ──────────────
     let conflictingBookings = 0;
 
@@ -3366,13 +3374,13 @@ const getAvailableSlots = async (req, res) => {
     // 6. Get booked slots for this date
     const bookedSlots = await db.query(
         `SELECT b.booking_time, b.booking_id,
-              COALESCE(MAX(bs.end_time)::text, b.booking_time::text) AS booking_end_time
+              (b.booking_time + COALESCE(SUM(bs.duration_minutes), 30) * interval '1 minute')::text AS booking_end_time
        FROM bookings b
        LEFT JOIN booking_services bs
               ON b.booking_id = bs.booking_id AND bs.status = 'active'
        WHERE b.vendor_id = $1
          AND b.booking_date = $2
-         AND b.booking_status IN ('confirmed', 'pending')
+         AND b.booking_status IN ('confirmed', 'pending', 'completed')
          AND b.status = 'active'
        GROUP BY b.booking_id, b.booking_time`,
         [shop.vendor_id, date]

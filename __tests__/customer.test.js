@@ -269,7 +269,7 @@ describe('POST /api/customer/bookings', () => {
     //
     // client.query sequence:
     //   BEGIN → vendorCheck → shopDetails → serviceRow(x1) →
-    //   existingBookings → shopHours → INSERT booking →
+    //   day lock → capacity and shop hours → INSERT booking →
     //   INSERT booking_services(x1) → COMMIT
     //
     // booking_date must be FUTURE (controller rejects past dates).
@@ -282,16 +282,11 @@ describe('POST /api/customer/bookings', () => {
       .mockResolvedValueOnce({ rows: [{ user_id: 5 }] })                                 // vendorCheck
       .mockResolvedValueOnce({ rows: [{ no_of_seats: 2, shop_id: 1 }] })                 // shopDetails
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_id: 1, price: 250, service_name: 'Haircut', default_duration_minutes: 30 }] }) // serviceRow
-      .mockResolvedValueOnce({ rows: [{ count: '0' }] })                                 // existingBookings count
+      .mockResolvedValueOnce({ rows: [{}] }) // day lock
       .mockResolvedValueOnce({ rows: [{ close_time: '21:00:00' }] })                     // shopHours
       .mockResolvedValueOnce({ rows: [{ booking_id: 100 }] })                            // INSERT booking
       .mockResolvedValueOnce({ rows: [] })                                                // INSERT booking_services
-      .mockResolvedValueOnce({ rows: [] });                                               // COMMIT
-
-    // The fire-and-forget notification checks the vendor profile first.
-    db.query.mockResolvedValueOnce({ rows: [] });
-    // After COMMIT — db.query (not client.query) fetches full booking for response
-    db.query.mockResolvedValueOnce({ rows: [{
+      .mockResolvedValueOnce({ rows: [{
       booking_id:   100,
       customer_id:  10,
       vendor_id:    5,
@@ -301,7 +296,9 @@ describe('POST /api/customer/bookings', () => {
       status:       'pending',
       total_price:  250,
       shop_name:    'Test Salon',
-    }] });
+    }] })
+      .mockResolvedValueOnce({ rows: [] }); // COMMIT
+    db.query.mockResolvedValueOnce({ rows: [] });
 
     // Act
     const res = await request(app)

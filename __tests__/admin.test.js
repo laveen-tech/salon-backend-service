@@ -385,25 +385,17 @@ describe('GET /api/admin/vendors/:id', () => {
 
 describe('PUT /api/admin/vendors/:id/verification', () => {
   test('should approve a vendor', async () => {
-    // Arrange — sequence for "approved":
-    //   1. vendorCheck (SELECT user_id FROM users WHERE user_id AND user_type='VENDOR')
-    //   2. shopCheck   (SELECT shop_id FROM vendor_shop_details WHERE user_id)
-    //   3. docs check  (SELECT document_id, verification_status FROM vendor_documents)
-    //      → empty array = no docs to validate, approval proceeds
-    //   4. UPDATE vendor_shop_details
-    //   5. INSERT notification (in-app, inside try/catch)
-    //   6. SELECT fcm_token (inside nested try/catch — fails gracefully if no token)
     const token = makeAdminToken();
     dc();
-    db.query
-      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })                                          // vendorCheck
-      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })                                           // shopCheck
-      .mockResolvedValueOnce({ rows: [] })                                                          // docs check (no docs → skip doc validation)
-      .mockResolvedValueOnce({ rows: [{ ...mockVendor, verification_status: 'approved' }] })       // UPDATE
-      .mockResolvedValueOnce({ rows: [] })                                                          // INSERT notification
-      .mockResolvedValueOnce({ rows: [] });                                                         // SELECT fcm_token (empty → skip push)
+    db.query.mockResolvedValueOnce({ rows: [{ user_id: 20 }] }).mockResolvedValue({ rows: [] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
+      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
-    // Act
     const res = await request(app)
       .put('/api/admin/vendors/20/verification')
       .set(auth(token))
@@ -415,18 +407,16 @@ describe('PUT /api/admin/vendors/:id/verification', () => {
   });
 
   test('should reject a vendor with admin comments', async () => {
-    // Arrange — sequence for "rejected" (no docs check):
-    //   vendorCheck → shopCheck → UPDATE → INSERT notification → SELECT fcm_token
     const token = makeAdminToken();
     dc();
-    db.query
-      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })
-      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })
-      .mockResolvedValueOnce({ rows: [{ ...mockVendor, verification_status: 'rejected' }] })
-      .mockResolvedValueOnce({ rows: [] })   // INSERT notification
-      .mockResolvedValueOnce({ rows: [] });  // SELECT fcm_token
+    db.query.mockResolvedValueOnce({ rows: [{ user_id: 20 }] }).mockResolvedValue({ rows: [] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'rejected' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
-    // Act
     const res = await request(app)
       .put('/api/admin/vendors/20/verification')
       .set(auth(token))
@@ -467,14 +457,15 @@ describe('GET /api/admin/vendors/:id/documents', () => {
 
 describe('PUT /api/admin/documents/:documentId/verification', () => {
   test('should verify a vendor document', async () => {
-    // Arrange — controller requires body field "status" (not "verification_status"),
-    //   valid values: 'approved' | 'rejected' | 'pending'.
-    //   Single UPDATE query that returns vendor_id if found.
     const token = makeAdminToken();
     dc();
-    db.query.mockResolvedValueOnce({ rows: [{ vendor_id: 20 }] }); // UPDATE RETURNING vendor_id
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ vendor_id: 20 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
 
-    // Act
     const res = await request(app)
       .put('/api/admin/documents/1/verification')
       .set(auth(token))
@@ -496,10 +487,15 @@ describe('DELETE /api/admin/documents/:documentId', () => {
     const token = makeAdminToken();
     dc();
     db.query
-      .mockResolvedValueOnce({ rows: [{ document_id: 1, vendor_id: 20, document_url: '/uploads/doc.pdf' }] })
-      .mockResolvedValueOnce({ rows: [] }); // soft-delete
+      .mockResolvedValueOnce({ rows: [{ document_id: 1, vendor_id: 20, document_url: '/uploads/doc.pdf' }] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ document_id: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
 
-    // Act
     const res = await request(app).delete('/api/admin/documents/1').set(auth(token));
 
     // Assert
@@ -937,6 +933,8 @@ describe('POST /api/admin/bookings', () => {
       .mockResolvedValueOnce({ rows: [] })                                              // BEGIN
       .mockResolvedValueOnce({ rows: [{ user_id: 5, user_type: 'CUSTOMER' }] })        // userCheck
       .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] }) // vendorCheck
+      .mockResolvedValueOnce({ rows: [] }) // day lock
+      .mockResolvedValueOnce({ rows: [{ open_time: '09:00', close_time: '21:00' }] })
       .mockResolvedValueOnce({ rows: [{ booking_id: 500, vendor_id: 20, user_id: 5, booking_date: bDate, booking_status: 'confirmed', total_amount: 300 }] }) // INSERT booking
       .mockResolvedValueOnce({ rows: [] })                                              // INSERT booking_services
       .mockResolvedValueOnce({ rows: [] });                                             // COMMIT

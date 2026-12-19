@@ -25,10 +25,14 @@ beforeEach(() => {
 describe('vendor review API compatibility', () => {
   test('keeps the legacy overall approval payload and response fields', async () => {
     const headers = authenticateRequest();
-    db.query
-      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })
-      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })
-      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved', admin_comments: 'Legacy payload', previous_status: 'pending' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ user_id: 20 }] }).mockResolvedValue({ rows: [] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
+      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const response = await request(app)
       .put('/api/admin/vendors/20/verification')
@@ -39,15 +43,19 @@ describe('vendor review API compatibility', () => {
     expect(response.body.success).toBe(true);
     expect(response.body.data.verification_status).toBe('approved');
     expect(response.body.data.previous_status).toBeUndefined();
-    expect(db.query).toHaveBeenCalledTimes(4); // device check + existing route queries
+    expect(db.query).toHaveBeenCalledTimes(2); // device and vendor checks
   });
 
   test('accepts partially_approved through the existing overall-status endpoint', async () => {
     const headers = authenticateRequest();
-    db.query
-      .mockResolvedValueOnce({ rows: [{ user_id: 20 }] })
-      .mockResolvedValueOnce({ rows: [{ shop_id: 1 }] })
-      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'partially_approved', previous_status: 'approved' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ user_id: 20 }] }).mockResolvedValue({ rows: [] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
+      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'partially_approved' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const response = await request(app)
       .put('/api/admin/vendors/20/verification')
@@ -58,16 +66,14 @@ describe('vendor review API compatibility', () => {
     expect(response.body.data.verification_status).toBe('partially_approved');
   });
 
-  test('keeps item-review response shape and recalculates live-shop status', async () => {
+  test('keeps item-review response shape and leaves final shop review to the admin', async () => {
     const headers = authenticateRequest();
+    db.pool.connect.mockResolvedValue(db.__mockClient);
     db.__mockClient.query
-      .mockResolvedValueOnce({ rows: [] }) // BEGIN
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ vendor_id: 20 }] })
-      .mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] })
-      .mockResolvedValueOnce({ rows: [] }) // item update
-      .mockResolvedValueOnce({ rows: [{ total: 3, approved: 2 }] })
-      .mockResolvedValueOnce({ rows: [] }) // shop status update
-      .mockResolvedValueOnce({ rows: [] }); // COMMIT
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const response = await request(app)
       .put('/api/admin/documents/44/verification')
@@ -79,8 +85,9 @@ describe('vendor review API compatibility', () => {
       success: true,
       message: 'Document rejected successfully.',
     });
-    expect(db.__mockClient.query.mock.calls[4][0]).toContain("verification_status = 'approved'");
-    expect(db.__mockClient.query.mock.calls[5][0]).toContain("'partially_approved'");
+    expect(db.__mockClient.query.mock.calls[2][0]).toContain('UPDATE vendor_documents');
+    expect(db.__mockClient.query.mock.calls[3][0]).toBe('COMMIT');
+    expect(db.__mockClient.query.mock.calls.some(([sql]) => sql.includes('UPDATE vendor_shop_details'))).toBe(false);
     expect(db.query).toHaveBeenCalledTimes(1); // only the existing auth/device check
   });
 

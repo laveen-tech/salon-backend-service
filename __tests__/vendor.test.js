@@ -251,6 +251,7 @@ describe('POST /api/vendor/block-time', () => {
     dc();
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })                                   // BEGIN
+      .mockResolvedValueOnce({ rows: [] }) // day lock
       .mockResolvedValueOnce({ rows: [{ cnt: '0' }] })                       // conflict check
       .mockResolvedValueOnce({ rows: [{ holiday_id: 10, holiday_date: futureDate() }] }) // INSERT holiday
       .mockResolvedValueOnce({ rows: [] });                                   // COMMIT
@@ -389,8 +390,14 @@ describe('DELETE /api/vendor/shop/images/:document_id', () => {
     const token = makeVendorToken();
     dc();
     db.query
-      .mockResolvedValueOnce({ rows: [{ document_id: 1, document_url: '/uploads/old.jpg', vendor_id: 20 }] })
-      .mockResolvedValueOnce({ rows: [] }); // soft-delete
+      .mockResolvedValueOnce({ rows: [{ document_id: 1, document_url: '/uploads/old.jpg', vendor_id: 20 }] });
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ document_id: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const res = await request(app)
       .delete('/api/vendor/shop/images/1')
@@ -763,6 +770,7 @@ describe('POST /api/vendor/bookings/offline', () => {
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })                                                     // BEGIN
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, price: 300, default_duration_minutes: 30 }] }) // serviceCheck svc 1
+      .mockResolvedValueOnce({ rows: [] }) // day lock
       .mockResolvedValueOnce({ rows: [{ open_time: '09:00', close_time: '21:00' }] }) // shop hours
       .mockResolvedValueOnce({ rows: [{ booking_id: 300 }] })                                 // INSERT booking
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_name: 'Haircut', price: 300, default_duration_minutes: 30 }] }) // serviceData svc 1
@@ -825,10 +833,13 @@ describe('PUT /api/vendor/bookings/:bookingId/accept', () => {
   test('should accept a confirmed booking', async () => {
     const token = makeVendorToken(20);
     dc();
-    db.query
-      .mockResolvedValueOnce({ rows: [mockBooking] })                           // SELECT booking
-      .mockResolvedValueOnce({ rows: [{ ...mockBooking, booking_status: 'confirmed' }] }) // UPDATE
-      .mockResolvedValueOnce({ rows: [{ shop_name: 'Style Studio' }] });         // shop name for notification
+    db.pool.connect.mockResolvedValue(db.__mockClient);
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [mockBooking] })
+      .mockResolvedValueOnce({ rows: [mockBooking] })
+      .mockResolvedValueOnce({ rows: [{ shop_name: 'Style Studio' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const res = await request(app)
       .put('/api/vendor/bookings/200/accept')
