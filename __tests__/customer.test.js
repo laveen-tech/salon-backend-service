@@ -288,6 +288,8 @@ describe('POST /api/customer/bookings', () => {
       .mockResolvedValueOnce({ rows: [] })                                                // INSERT booking_services
       .mockResolvedValueOnce({ rows: [] });                                               // COMMIT
 
+    // The fire-and-forget notification checks the vendor profile first.
+    db.query.mockResolvedValueOnce({ rows: [] });
     // After COMMIT — db.query (not client.query) fetches full booking for response
     db.query.mockResolvedValueOnce({ rows: [{
       booking_id:   100,

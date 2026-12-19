@@ -1,3 +1,4 @@
+const { getISTDateString, getISTDateParts } = require('../config/istDateTime');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
 const multer = require('multer');
@@ -24,7 +25,7 @@ const {
 // ============================================
 const getDashboardStats = async (req, res) => {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getISTDateString();
 
     // User Statistics by Type (using 'role' column, not user_type)
     const userStats = await db.query(`
@@ -2666,11 +2667,7 @@ const createBooking = async (req, res) => {
       });
     }
     
-    const bookingDate = new Date(bookingData.booking_date);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    if (bookingDate < today) {
+    if (!getISTDateParts(bookingData.booking_date) || bookingData.booking_date < getISTDateString()) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,

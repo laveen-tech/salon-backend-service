@@ -763,6 +763,7 @@ describe('POST /api/vendor/bookings/offline', () => {
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })                                                     // BEGIN
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, price: 300, default_duration_minutes: 30 }] }) // serviceCheck svc 1
+      .mockResolvedValueOnce({ rows: [{ open_time: '09:00', close_time: '21:00' }] }) // shop hours
       .mockResolvedValueOnce({ rows: [{ booking_id: 300 }] })                                 // INSERT booking
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_name: 'Haircut', price: 300, default_duration_minutes: 30 }] }) // serviceData svc 1
       .mockResolvedValueOnce({ rows: [] })                                                     // INSERT booking_services svc 1

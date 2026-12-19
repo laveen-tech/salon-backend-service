@@ -1,4 +1,7 @@
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
+// SQL DATE is a calendar date. Preserve it as YYYY-MM-DD instead of
+// serializing local midnight to a UTC timestamp on the previous day.
+types.setTypeParser(1082, value => value);
 require('dotenv').config();
 process.env.TZ = 'Asia/Kolkata';
 

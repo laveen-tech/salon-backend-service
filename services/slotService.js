@@ -30,6 +30,29 @@ function toMins(t) {
 }
 
 /** total minutes since midnight  →  "HH:MM" */
+function overlaps(start, end, otherStart, otherEnd) {
+    return start < otherEnd && end > otherStart;
+}
+
+function shopTimingError(shop, startTime, durationMinutes) {
+    const start = toMins(startTime);
+    const end = start + Number(durationMinutes);
+    if (!startTime || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+        return 'Invalid booking timing.';
+    }
+    if (shop.open_time && start < toMins(shop.open_time)) {
+        return 'Booking would start before opening time.';
+    }
+    if (shop.close_time && end > toMins(shop.close_time)) {
+        return 'Booking would end after closing time. Please choose an earlier slot.';
+    }
+    if (shop.break_start_time && shop.break_end_time &&
+        overlaps(start, end, toMins(shop.break_start_time), toMins(shop.break_end_time))) {
+        return 'Booking overlaps the shop break time. Please choose another slot.';
+    }
+    return null;
+}
+
 function fromMins(m) {
     const h  = Math.floor(m / 60).toString().padStart(2, '0');
     const mn = (m % 60).toString().padStart(2, '0');
@@ -207,7 +230,7 @@ async function getAvailableSlots(shopId, date) {
         // ── Break time ───────────────────────────────────────────────────────
         const isBreak =
             brkStart !== null && brkEnd !== null &&
-            cur >= brkStart && cur < brkEnd;
+            overlaps(cur, Math.min(cur + SLOT_INTERVAL, closeMins), brkStart, brkEnd);
 
         if (isBreak) {
             slots.push({
@@ -222,7 +245,7 @@ async function getAvailableSlots(shopId, date) {
 
         // ── Partial-day block ────────────────────────────────────────────────
         const isBlocked = blockedRanges.some(
-            r => cur >= r.startMins && cur < r.endMins
+            r => overlaps(cur, Math.min(cur + SLOT_INTERVAL, closeMins), r.startMins, r.endMins)
         );
 
         if (isBlocked) {
@@ -267,4 +290,4 @@ async function getAvailableSlots(shopId, date) {
     };
 }
 
-module.exports = { getAvailableSlots };
+module.exports = { getAvailableSlots, shopTimingError, overlaps, SLOT_INTERVAL };

@@ -152,6 +152,10 @@ const getAllShops = async (req, res) => {
         vsd.longitude,
         vsd.open_time,
         vsd.close_time,
+        vsd.break_start_time,
+        vsd.break_end_time,
+        vsd.weekly_holiday,
+        vsd.no_of_seats,
         vm.average_rating,
         vm.total_reviews,
         vm.total_bookings,
@@ -404,7 +408,7 @@ const getShopDetails = async (req, res) => {
 };
 
 // Get available time slots for booking
-const { getAvailableSlots: _getSlots } = require('../services/slotService');
+const { getAvailableSlots: _getSlots, shopTimingError } = require('../services/slotService');
 
 const getAvailableSlots = async (req, res) => {
   try {
@@ -729,22 +733,15 @@ const createBooking = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Selected time slot is not available.' });
     }
 
-    // Close time check
+    // Validate the full service duration against current shop hours and break.
     const shopHours = await client.query(
-        `SELECT close_time FROM vendor_shop_details WHERE user_id = $1`,
+        'SELECT open_time, close_time, break_start_time, break_end_time FROM vendor_shop_details WHERE user_id = $1',
         [vendorIdInt]
     );
-    const closeTime = shopHours.rows[0]?.close_time ?? '21:00:00';
-    const [ch, cm]  = closeTime.split(':').map(Number);
-    const closeMins = ch * 60 + cm;
-    const [th, tm]  = timeSlot.split(':').map(Number);
-    const bookingEndMins = th * 60 + tm + totalDuration;
-    if (bookingEndMins > closeMins) {
+    const timingError = shopTimingError(shopHours.rows[0] || {}, timeSlot, totalDuration);
+    if (timingError) {
       await client.query('ROLLBACK');
-      return res.status(400).json({
-        success: false,
-        message: 'Booking would end after closing time. Please choose an earlier slot.',
-      });
+      return res.status(400).json({ success: false, message: timingError });
     }
 
     // Insert booking
@@ -802,7 +799,7 @@ const createBooking = async (req, res) => {
         $1::INTEGER AS total_duration,
         cp.name AS customer_name, cu.phone_number AS customer_phone,
         vsd.shop_name,
-        TO_CHAR(b.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+        TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
        FROM bookings b
        JOIN vendor_shop_details vsd ON vsd.user_id = b.vendor_id
        JOIN users cu ON cu.user_id = b.user_id
@@ -1050,7 +1047,7 @@ const createBooking = async (req, res) => {
 //         cp.name AS customer_name,
 //         cu.phone_number AS customer_phone,
 //         vsd.shop_name,
-//         TO_CHAR(b.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+//         TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
 //       FROM bookings b
 //       JOIN vendor_shop_details vsd ON vsd.user_id = b.vendor_id
 //       JOIN users cu ON cu.user_id = b.user_id
@@ -1119,7 +1116,7 @@ const getMyBookings = async (req, res) => {
     cp.name AS customer_name,
     cu.phone_number AS customer_phone,
     vsd.shop_name,
-    TO_CHAR(b.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+    TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
     
     COALESCE(
       (SELECT SUM(bs.duration_minutes)

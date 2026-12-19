@@ -1,3 +1,4 @@
+const { shopTimingError, overlaps, SLOT_INTERVAL } = require('../services/slotService');
 const db = require('../config/database');
 const multer = require('multer');
 const {
@@ -1164,7 +1165,13 @@ const acceptBooking = async (req, res) => {
     const { bookingId } = req.params;
 
     const booking = await db.query(
-        `SELECT booking_id, user_id, booking_status
+        `SELECT booking_id, user_id, booking_status, booking_time,
+              COALESCE((SELECT SUM(duration_minutes) FROM booking_services
+                        WHERE booking_id = bookings.booking_id AND status = 'active'), 30)::int AS total_duration,
+              (SELECT open_time FROM vendor_shop_details WHERE user_id = $2) AS open_time,
+              (SELECT close_time FROM vendor_shop_details WHERE user_id = $2) AS close_time,
+              (SELECT break_start_time FROM vendor_shop_details WHERE user_id = $2) AS break_start_time,
+              (SELECT break_end_time FROM vendor_shop_details WHERE user_id = $2) AS break_end_time
        FROM bookings
        WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
         [bookingId, vendorId]
@@ -1181,6 +1188,12 @@ const acceptBooking = async (req, res) => {
         success: false,
         message: `Cannot accept booking with status: ${booking_status}`,
       });
+    }
+
+    if (booking_status === 'pending') {
+      const item = booking.rows[0];
+      const timingError = shopTimingError(item, item.booking_time, item.total_duration);
+      if (timingError) return res.status(400).json({ success: false, message: timingError });
     }
 
     // FIX: removed vendor_notes — column does not exist in bookings table
@@ -1858,6 +1871,16 @@ const createOfflineBooking = async (req, res) => {
 
       totalPrice += parseFloat(serviceCheck.rows[0].price);
       totalDuration += parseInt(serviceCheck.rows[0].default_duration_minutes);
+    }
+
+    const shopHours = await client.query(
+      'SELECT open_time, close_time, break_start_time, break_end_time FROM vendor_shop_details WHERE user_id = $1',
+      [vendorId]
+    );
+    const timingError = shopTimingError(shopHours.rows[0] || {}, booking_time, totalDuration);
+    if (timingError) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: timingError });
     }
 
     // Build customer_notes JSON — stores walk-in customer info
@@ -3369,22 +3392,22 @@ const getAvailableSlots = async (req, res) => {
     const slots = [];
     const noOfSeats = shop.no_of_seats || 1;
 
-    for (let m = openMin; m < closeMin; m += 30) {
+    for (let m = openMin; m < closeMin; m += SLOT_INTERVAL) {
       const hh   = String(Math.floor(m / 60)).padStart(2, '0');
       const mm   = String(m % 60).padStart(2, '0');
       const slotTime  = `${hh}:${mm}`;
-      const slotEndMin = m + 30;
+      const slotEndMin = Math.min(m + SLOT_INTERVAL, closeMin);
 
       // Break window check
       const isBreak = breakStartMin !== null
-          && m >= breakStartMin
-          && m < breakEndMin;
+          && breakEndMin !== null
+          && overlaps(m, slotEndMin, breakStartMin, breakEndMin);
 
       // Blocked range check
       const isBlocked = blockedRanges.some(range => {
         const blockStart = toMinutes(range.start);
         const blockEnd   = toMinutes(range.end);
-        return m >= blockStart && m < blockEnd;
+        return overlaps(m, slotEndMin, blockStart, blockEnd);
       });
 
       // Count how many confirmed bookings overlap this 30-min slot
