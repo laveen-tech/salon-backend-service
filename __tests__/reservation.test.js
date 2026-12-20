@@ -36,22 +36,14 @@ test('readiness reports database failures without exposing details', async () =>
   await request(app).get('/health').expect(200);
 });
 
-test.each([false, true])('retry when request payload changed = %s', async changed => {
-  let fingerprint;
+test('legacy request ID does not require a booking requests table', async () => {
   const client = db.__mockClient;
   db.pool.connect.mockResolvedValue(client);
-  client.query.mockImplementation(async (sql, params) => {
-    if (sql.includes('INSERT INTO booking_requests')) fingerprint = params[2];
-    if (sql.includes('SELECT fingerprint')) return { rows: [{
-      fingerprint: changed ? 'different' : fingerprint, response: { data: { booking_id: 123 } }
-    }] };
-    return { rows: [] };
-  });
+  client.query.mockImplementation(async () => ({ rows: [] }));
   const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
   await createBooking({ user: { userId: 7 }, body: { vendor_id: 20, service_ids: [1],
     booking_date: '2027-01-05', booking_time: '10:00', request_id: 'test-request-12345' } }, res);
-  expect(res.status).toHaveBeenCalledWith(changed ? 409 : 201);
-  if (!changed) expect(res.json).toHaveBeenCalledWith({ data: { booking_id: 123 } });
-  expect(client.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO bookings'))).toBe(false);
+  expect(res.status).toHaveBeenCalledWith(404);
+  expect(client.query.mock.calls.some(([sql]) => sql.includes('booking_requests'))).toBe(false);
   expect(client.release).toHaveBeenCalled();
 });

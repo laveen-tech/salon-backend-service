@@ -1,5 +1,6 @@
 const { reservationError } = require('../services/slotService');
 const { getISTDateString, getISTDateParts } = require('../config/istDateTime');
+const { notifyUser } = require('../services/userNotificationService');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
 const multer = require('multer');
@@ -722,6 +723,8 @@ const updateVendorVerification = async (req, res) => {
     );
 
     await client.query('COMMIT');
+    client.release();
+    client = null;
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Vendor shop details not found.' });
@@ -774,6 +777,12 @@ const updateVendorVerification = async (req, res) => {
     }
 
 
+    if (storedStatus === 'approved' && previousStatus !== 'approved') {
+      await notifyUser({ userId: id, title: 'Shop approved',
+        message: 'Your shop is approved and visible to customers.',
+        type: 'shop_verification', data: { status: storedStatus } });
+    }
+
     res.json({
       success: true,
       message: `Vendor shop ${storedStatus} successfully.`,
@@ -814,7 +823,7 @@ const updateDocumentVerification = async (req, res) => {
     client = await db.pool.connect();
     await client.query('BEGIN');
     const item = await client.query(
-      `SELECT vendor_id FROM vendor_documents WHERE document_id = $1 AND status = 'active'`,
+      `SELECT vendor_id, document_type, verification_status FROM vendor_documents WHERE document_id = $1 AND status = 'active' FOR UPDATE`,
       [documentId]
     );
     if (item.rows.length === 0) {
@@ -831,6 +840,16 @@ const updateDocumentVerification = async (req, res) => {
     );
 
     await client.query('COMMIT');
+    client.release();
+    client = null;
+
+    if (item.rows[0].verification_status !== status && ['approved', 'rejected'].includes(status)) {
+      const kind = ({ business_license: 'Shop license', identity_proof: 'Identity proof',
+        shop_profile_image: 'Shop photo', shop_gallery_image: 'Shop photo' })[item.rows[0].document_type] || 'Document';
+      await notifyUser({ userId: vendorId, title: kind + (status === 'approved' ? ' approved' : ' rejected'),
+        message: status === 'approved' ? kind + ' was approved.' : kind + ' was rejected. Reason: ' + comments,
+        type: 'document_verification', data: { document_id: documentId, status } });
+    }
 
     res.json({
       success: true,

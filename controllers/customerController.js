@@ -1,4 +1,5 @@
 const db = require('../config/database');
+const { notifyUser } = require('../services/userNotificationService');
 const admin = require('../config/firebase');
 function normalizeTime(t) {
   if (!t) return t;
@@ -675,30 +676,6 @@ const createBooking = async (req, res) => {
     // ── Rest of the existing createBooking logic continues unchanged ───────
     await client.query('BEGIN');
 
-    const requestId = req.body.request_id;
-    if (requestId != null) {
-      if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,64}$/.test(requestId)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ success: false, message: 'Invalid booking request ID.' });
-      }
-      const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify(
-        [vendorIdInt, booking_date, timeSlot, serviceIdsList, payment_method || 'cash', notes || '']
-      )).digest('hex');
-      const claim = await client.query(
-        'INSERT INTO booking_requests (user_id, request_id, fingerprint) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING request_id',
-        [customerId, requestId, fingerprint]
-      );
-      if (!claim.rows.length) {
-        const { rows: [saved] } = await client.query(
-          'SELECT fingerprint, response FROM booking_requests WHERE user_id=$1 AND request_id=$2',
-          [customerId, requestId]
-        );
-        await client.query('ROLLBACK');
-        if (saved?.fingerprint === fingerprint && saved.response) return res.status(201).json(saved.response);
-        return res.status(409).json({ success: false, message: 'Request ID already used for a different booking.' });
-      }
-    }
-
     const vendorCheck = await client.query(
         `SELECT user_id FROM users WHERE user_id = $1 AND user_type = 'VENDOR' AND status = 'active'`,
         [vendorIdInt]
@@ -817,10 +794,6 @@ const createBooking = async (req, res) => {
         })),
       },
     };
-    if (requestId != null) {
-      await client.query('UPDATE booking_requests SET response=$3 WHERE user_id=$1 AND request_id=$2',
-        [customerId, requestId, response]);
-    }
     await client.query('COMMIT');
 
     // 🔔 Notify vendor — fire-and-forget so the customer response isn't delayed
@@ -1372,29 +1345,13 @@ const cancelBooking = async (req, res) => {
         [booking.rows[0].vendor_id]
     );
 
-    // Send notification to vendor
-    try {
-      const vendorFCM = await db.query(
-          'SELECT fcm_token FROM user_profiles WHERE user_id = $1 AND is_current = true',
-          [booking.rows[0].vendor_id]
-      );
-
-      if (vendorFCM.rows[0]?.fcm_token) {
-        await admin.messaging().send({
-          token: vendorFCM.rows[0].fcm_token,
-          notification: {
-            title: 'Booking Cancelled',
-            body: `A booking has been cancelled by customer`
-          },
-          data: {
-            type: 'booking_cancelled',
-            booking_id: bookingId.toString()
-          }
-        });
-      }
-    } catch (notifError) {
-      console.error('Notification error:', notifError);
-    }
+    await notifyUser({
+      userId: booking.rows[0].vendor_id,
+      title: 'Booking cancelled',
+      message: 'A customer cancelled booking #' + bookingId + '.',
+      type: 'booking_cancelled',
+      data: { booking_id: bookingId },
+    });
 
     res.json({
       success: true,

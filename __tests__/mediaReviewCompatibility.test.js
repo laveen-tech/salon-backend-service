@@ -43,7 +43,7 @@ describe('vendor review API compatibility', () => {
     expect(response.body.success).toBe(true);
     expect(response.body.data.verification_status).toBe('approved');
     expect(response.body.data.previous_status).toBeUndefined();
-    expect(db.query).toHaveBeenCalledTimes(2); // device and vendor checks
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes('INSERT INTO notifications') && args[3] === 'shop_verification')).toBe(true);
   });
 
   test('accepts partially_approved through the existing overall-status endpoint', async () => {
@@ -88,7 +88,7 @@ describe('vendor review API compatibility', () => {
     expect(db.__mockClient.query.mock.calls[2][0]).toContain('UPDATE vendor_documents');
     expect(db.__mockClient.query.mock.calls[3][0]).toBe('COMMIT');
     expect(db.__mockClient.query.mock.calls.some(([sql]) => sql.includes('UPDATE vendor_shop_details'))).toBe(false);
-    expect(db.query).toHaveBeenCalledTimes(1); // only the existing auth/device check
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes('INSERT INTO notifications') && args[3] === 'document_verification')).toBe(true);
   });
 
   test('rejects invalid item status before opening a database transaction', async () => {
