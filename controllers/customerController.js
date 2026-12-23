@@ -1,4 +1,8 @@
 const db = require('../config/database');
+const { listCustomerCategories, listServicesByCategory } = require('../repositories/serviceCatalogueRepository');
+const { loadNotifications } = require('../services/notificationQueryService');
+const { loadCustomerBookings } = require('../services/bookingHistoryService');
+const { loadCustomerShopDetails, loadCustomerShops } = require('../services/customerShopService');
 const { notifyUser } = require('../services/userNotificationService');
 const admin = require('../config/firebase');
 function normalizeTime(t) {
@@ -123,157 +127,12 @@ const getAllShops = async (req, res) => {
       latitude, longitude   // ✅ accept from query params
     } = req.query;
 
-    const offset = (page - 1) * limit;
-    const hasLocation = latitude && longitude &&
-        !isNaN(parseFloat(latitude)) &&
-        !isNaN(parseFloat(longitude));
-
-    // ✅ Distance formula included only when coords are available
-    const distanceExpr = hasLocation
-        ? `ROUND(
-          6371000 * acos(
-            cos(radians(${ /* will be parameterized below */ 'LAT_PARAM'})) *
-            cos(radians(vsd.latitude::float)) *
-            cos(radians(vsd.longitude::float) - radians(${'LNG_PARAM'})) +
-            sin(radians(${'LAT_PARAM'})) *
-            sin(radians(vsd.latitude::float))
-          )
-        )::float`
-        : 'NULL';
-
-    let query = `
-      SELECT 
-        u.user_id as vendor_id,
-        vsd.shop_id,
-        vsd.shop_name,
-        vsd.shop_address,
-        vsd.city,
-        vsd.state,
-        vsd.latitude,
-        vsd.longitude,
-        vsd.open_time,
-        vsd.close_time,
-        vsd.break_start_time,
-        vsd.break_end_time,
-        vsd.weekly_holiday,
-        vsd.no_of_seats,
-        vm.average_rating,
-        vm.total_reviews,
-        vm.total_bookings,
-        (SELECT document_url FROM vendor_documents 
-         WHERE vendor_id = u.user_id 
-           AND document_type IN ('shop_profile_image', 'shop_gallery_image')
-           AND status = 'active' 
-           AND verification_status = 'approved'
-         ORDER BY is_primary DESC, created_at DESC
-         LIMIT 1) as profile_image,
-        (SELECT COUNT(*) FROM vendor_services vs 
-         WHERE vs.vendor_id = u.user_id 
-           AND vs.status = 'active' 
-           AND vs.is_available = true) as services_count
-      FROM users u
-      INNER JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
-      LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
-      WHERE u.user_type = 'VENDOR' 
-        AND u.status = 'active' 
-        AND vsd.status = 'active'
-        AND vsd.verification_status IN ('approved', 'partially_approved')
-    `;
-
-    const params = [];
-    let paramCount = 1;
-
-    // ✅ Inject lat/lng as first params if available
-    if (hasLocation) {
-      params.push(parseFloat(latitude));  // $1 = lat
-      params.push(parseFloat(longitude)); // $2 = lng
-      paramCount = 3;
-
-      // Replace placeholders with real param numbers
-      query = query.replace('LAT_PARAM', '1').replace('LNG_PARAM', '2')
-          .replace('LAT_PARAM', '1'); // second occurrence
-
-      // Re-inject distance into SELECT
-      query = query.replace(
-          'vm.total_bookings,',
-          `vm.total_bookings,
-        ROUND(
-          6371000 * acos(
-            GREATEST(-1, LEAST(1,
-              cos(radians($1)) *
-              cos(radians(vsd.latitude::float)) *
-              cos(radians(vsd.longitude::float) - radians($2)) +
-              sin(radians($1)) *
-              sin(radians(vsd.latitude::float))
-            ))
-          )
-        )::float as distance,`
-      );
-    } else {
-      query = query.replace('vm.total_bookings,', 'vm.total_bookings, NULL as distance,');
-    }
-
-    if (city) {
-      query += ` AND vsd.city ILIKE $${paramCount}`;
-      params.push(`%${city}%`);
-      paramCount++;
-    }
-
-    if (search) {
-      query += ` AND (vsd.shop_name ILIKE $${paramCount} OR vsd.shop_address ILIKE $${paramCount})`;
-      params.push(`%${search}%`);
-      paramCount++;
-    }
-
-    if (category) {
-      query += ` AND EXISTS (
-        SELECT 1 FROM vendor_services vs 
-        INNER JOIN services_master sm ON vs.service_id = sm.service_id
-        WHERE vs.vendor_id = u.user_id 
-          AND sm.category = $${paramCount}
-          AND vs.status = 'active'
-      )`;
-      params.push(category);
-      paramCount++;
-    }
-
-    // Count total
-    const countQuery = `SELECT COUNT(*) FROM (${query}) as total_count`;
-    const countResult = await db.query(countQuery, params);
-    const total = parseInt(countResult.rows[0].count);
-
-    // Sorting
-    switch(sort_by) {
-      case 'distance':
-        // Only sort by distance if coords available, else fall through to rating
-        query += hasLocation
-            ? ` ORDER BY distance ASC NULLS LAST`
-            : ` ORDER BY vm.average_rating DESC NULLS LAST`;
-        break;
-      case 'reviews':
-        query += ` ORDER BY vm.total_reviews DESC NULLS LAST`;
-        break;
-      default: // rating
-        query += ` ORDER BY vm.average_rating DESC NULLS LAST`;
-    }
-
-    query += ` LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
-    params.push(limit, offset);
-
-    const result = await db.query(query, params);
+    const data = await loadCustomerShops({ city, search, category, sort_by, page, limit, latitude, longitude });
 
     res.json({
       success: true,
       message: "Loaded",
-      data: {
-        shops: result.rows,
-        pagination: {
-          total,
-          page: parseInt(page),
-          limit: parseInt(limit),
-          totalPages: Math.ceil(total / limit)
-        }
-      }
+      data
     });
 
   } catch (error) {
@@ -291,111 +150,18 @@ const getShopDetails = async (req, res) => {
   try {
     const { shopId } = req.params;
 
-    // Get shop basic details
-    const shopQuery = `
-      SELECT 
-        u.user_id as vendor_id,
-        vsd.shop_id,
-        vsd.shop_name,
-        vsd.shop_address,
-        vsd.city,
-        vsd.state,
-        vsd.latitude,
-        vsd.longitude,
-        vsd.open_time,
-        vsd.close_time,
-        vsd.break_start_time,
-        vsd.break_end_time,
-        vsd.weekly_holiday,
-        vsd.no_of_seats,
-        vsd.no_of_workers,
-        vm.average_rating,
-        vm.total_reviews,
-        vm.total_bookings,
-        vm.completed_bookings,
-        up.name as owner_name,
-        u.phone_number as contact_number
-      FROM users u
-      INNER JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
-      LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-      WHERE vsd.shop_id = $1 
-        AND vsd.status = 'active'
-        AND u.status = 'active' 
-        AND vsd.verification_status IN ('approved', 'partially_approved')
-    `;
-
-    const shop = await db.query(shopQuery, [shopId]);
-
-    if (shop.rows.length === 0) {
+    const data = await loadCustomerShopDetails(shopId);
+    if (!data) {
       return res.status(404).json({
         success: false,
         message: 'Shop not found or not available.'
       });
     }
 
-    const shopData = shop.rows[0];
-
-    // Get shop images — only approved images are visible to customers
-    const images = await db.query(
-        `SELECT document_id, document_url, document_type, is_primary
-       FROM vendor_documents
-       WHERE vendor_id = $1
-         AND document_type IN ('shop_profile_image', 'shop_gallery_image')
-         AND status = 'active'
-         AND verification_status = 'approved'
-       ORDER BY is_primary DESC, created_at DESC`,
-        [shopData.vendor_id]
-    );
-
-    // Get shop services
-    const services = await db.query(
-        `SELECT 
-        vs.vendor_service_id,
-        sm.service_id,
-        sm.service_name,
-        sm.service_description as description,
-        sm.category,
-        vs.price,
-        sm.default_duration_minutes as duration_minutes,
-        vs.is_available
-      FROM vendor_services vs
-      INNER JOIN services_master sm ON vs.service_id = sm.service_id
-      WHERE vs.vendor_id = $1 
-        AND vs.status = 'active'
-        AND sm.status = 'active'
-        AND vs.is_available = true
-      ORDER BY sm.category, sm.service_name`,
-        [shopData.vendor_id]
-    );
-
-    // Get recent reviews
-    const reviews = await db.query(
-        `SELECT 
-        r.review_id,
-        r.rating,
-        r.review_text,
-        r.created_at,
-        up.name as customer_name,
-        (SELECT profile_picture FROM user_profiles 
-         WHERE user_id = r.user_id AND is_current = true) as customer_photo
-      FROM reviews r
-      LEFT JOIN user_profiles up ON r.user_id = up.user_id AND up.is_current = true
-      WHERE r.vendor_id = $1 AND r.status = 'active'
-      ORDER BY r.created_at DESC
-      LIMIT 10`,
-        [shopData.vendor_id]
-    );
-
     res.json({
       success: true,
       message: "Loaded",
-      data: {
-        ...shopData,
-        images: images.rows,
-        services: services.rows,
-        reviews: reviews.rows
-      }
+      data
     });
 
   } catch (error) {
@@ -424,21 +190,6 @@ const getAvailableSlots = async (req, res) => {
     }
 
     const result = await _getSlots(shopId, date);
-    // Get shop details
-    const shop = await db.query(
-      `SELECT 
-        user_id,
-        open_time,
-        close_time,
-        break_start_time,
-        break_end_time,
-        weekly_holiday,
-        no_of_seats
-      FROM vendor_shop_details
-      WHERE shop_id = $1`,
-        [shopId]
-    );
-
     if (result.error) {
       return res.status(404).json({ success: false, message: result.error });
     }
@@ -482,129 +233,7 @@ const getAvailableSlots = async (req, res) => {
     });
   }
 };
-// const getAvailableSlots = async (req, res) => {
-//   try {
-//     const { shopId } = req.params;
-//     const { date } = req.query;
-//
-//     if (!date) {
-//       return res.status(400).json({ success: false, message: 'Date is required.' });
-//     }
-//
-//     const shop = await db.query(
-//         `SELECT user_id, open_time, close_time, break_start_time, break_end_time, weekly_holiday, no_of_seats
-//        FROM vendor_shop_details WHERE shop_id = $1`,
-//         [shopId]
-//     );
-//
-//     if (shop.rows.length === 0) {
-//       return res.status(404).json({ success: false, message: 'Shop not found.' });
-//     }
-//
-//     const shopData = shop.rows[0];
-//     const bookingDate = new Date(date);
-//     const dayOfWeek = bookingDate.toLocaleDateString('en-US', { weekday: 'long' });
-//
-//     if (shopData.weekly_holiday && shopData.weekly_holiday.toLowerCase() === dayOfWeek.toLowerCase()) {
-//       return res.json({
-//         success: true,
-//         data: { is_closed: true, message: `Shop is closed on ${dayOfWeek}`, available_slots: [] }
-//       });
-//     }
-//
-//     // ✅ ADD THESE — were missing after patch
-//     const openTime = shopData.open_time;
-//     const closeTime = shopData.close_time;
-//     const breakStart = shopData.break_start_time;
-//     const breakEnd = shopData.break_end_time;
-//
-//     // Fetch all active bookings with their duration
-//     const existingBookings = await db.query(
-//         `SELECT
-//          booking_time,
-//          COALESCE(
-//            (SELECT SUM(bs.duration_minutes)
-//             FROM booking_services bs
-//             WHERE bs.booking_id = b.booking_id AND bs.status = 'active'),
-//            30
-//          ) AS total_duration
-//        FROM bookings b
-//        WHERE vendor_id = $1
-//          AND booking_date = $2
-//          AND booking_status IN ('confirmed', 'pending', 'completed')
-//          AND status = 'active'`,
-//         [shopData.user_id, date]
-//     );
-//
-//     // Build occupied set — each booking blocks all slots it covers
-//     const occupiedCounts = {};
-//     for (const booking of existingBookings.rows) {
-//       const bookedSlots = getOccupiedSlots(
-//           booking.booking_time.substring(0, 5),
-//           parseInt(booking.total_duration) || 30
-//       );
-//       for (const s of bookedSlots) {
-//         occupiedCounts[s] = (occupiedCounts[s] || 0) + 1;
-//       }
-//     }
-//
-//     const slots = [];
-//     let currentTime = new Date(`2000-01-01 ${openTime}`);
-//     const endTime = new Date(`2000-01-01 ${closeTime}`);
-//
-//     while (currentTime < endTime) {
-//       const timeString = currentTime.toTimeString().slice(0, 5);
-//
-//       let isDuringBreak = false;
-//       if (breakStart && breakEnd) {
-//         const slotTime = new Date(`2000-01-01 ${timeString}`);
-//         const breakStartTime = new Date(`2000-01-01 ${breakStart}`);
-//         const breakEndTime = new Date(`2000-01-01 ${breakEnd}`);
-//         isDuringBreak = slotTime >= breakStartTime && slotTime < breakEndTime;
-//       }
-//
-//       const bookedCount = occupiedCounts[timeString] || 0;
-//       const availableSeats = Math.max(0, shopData.no_of_seats - bookedCount);
-//
-//       slots.push({
-//         time: timeString,
-//         available_seats: isDuringBreak ? 0 : availableSeats,
-//         is_available: !isDuringBreak && availableSeats > 0,
-//         is_break: isDuringBreak,
-//       });
-//
-//       currentTime.setMinutes(currentTime.getMinutes() + 30);
-//     }
-//
-//     res.json({
-//       success: true,
-//       message: "Loaded",
-//       data: {
-//         is_closed: false,
-//         date,
-//         open_time: openTime,
-//         close_time: closeTime,
-//         break_start_time: breakStart,
-//         break_end_time: breakEnd,
-//         total_seats: shopData.no_of_seats,
-//         available_slots: slots
-//       }
-//     });
-//
-//   } catch (error) {
-//     console.error('Get available slots error:', error);
-//     res.status(500).json({ success: false, message: 'Error fetching available slots.', error: error.message });
-//   }
-// };
 
-
-
-// ============================================
-// BOOKING MANAGEMENT
-// ============================================
-// ============================================
-// BOOKING MANAGEMENT
-// ============================================
 // ============================================
 // BOOKING MANAGEMENT
 // ============================================
@@ -816,393 +445,19 @@ const createBooking = async (req, res) => {
     client.release();
   }
 };
-// Create Booking API
-// const createBooking = async (req, res) => {
-//   const client = await db.pool.connect();
-//
-//   try {
-//     const customerId = req.user.userId;
-//     const {
-//       vendor_id,
-//       booking_date,
-//       booking_time,
-//       time_slot,
-//       services,
-//       service_ids,
-//       notes,
-//       payment_method
-//     } = req.body;
-//
-//     // const timeSlot = time_slot || booking_time;
-//     const timeSlot = normalizeTime(time_slot || booking_time);
-//
-//     let serviceIdsList = [];
-//     if (service_ids && Array.isArray(service_ids)) {
-//       serviceIdsList = service_ids;
-//     } else if (services && Array.isArray(services)) {
-//       serviceIdsList = services.map(s =>
-//           parseInt(s.vendor_service_id) || parseInt(s.service_id)
-//       );
-//     }
-//
-//     if (!vendor_id || !booking_date || !timeSlot || !serviceIdsList.length) {
-//       return res.status(400).json({
-//         success: false,
-//         message: 'Vendor ID, booking date, time, and services are required.',
-//       });
-//     }
-//
-//     await client.query('BEGIN');
-//
-//     const vendorCheck = await client.query(
-//         `SELECT user_id FROM users
-//        WHERE user_id = $1 AND user_type = 'VENDOR' AND status = 'active'`,
-//         [vendor_id]
-//     );
-//
-//     if (!vendorCheck.rows.length) {
-//       await client.query('ROLLBACK');
-//       return res.status(404).json({
-//         success: false,
-//         message: 'Vendor not found or not available.',
-//       });
-//     }
-//
-//     if (vendorCheck.rows[0].status !== 'active') {
-//     }
-//
-//     const shopDetails = await client.query(
-//         `SELECT no_of_seats, shop_id
-//        FROM vendor_shop_details WHERE user_id = $1`,
-//         [vendor_id]
-//     );
-//
-//     if (!shopDetails.rows.length) {
-//       await client.query('ROLLBACK');
-//       return res.status(404).json({
-//         success: false,
-//         message: 'Vendor shop details not found.',
-//       });
-//     }
-//
-//     const existingBookings = await client.query(
-//         `SELECT COUNT(*)
-//        FROM bookings
-//        WHERE vendor_id = $1
-//          AND booking_date = $2
-//          AND booking_time = $3
-//          AND booking_status IN ('confirmed', 'completed')
-//          AND status = 'active'`,
-//         [vendor_id, booking_date, timeSlot]
-//     );
-//
-//     if (
-//         parseInt(existingBookings.rows[0].count, 10) >=
-//         shopDetails.rows[0].no_of_seats
-//     ) {
-//       await client.query('ROLLBACK');
-//       return res.status(400).json({
-//         success: false,
-//         message: 'Selected time slot is not available.',
-//       });
-//     }
-//
-//     let totalPrice = 0;
-//     let totalDuration = 0;
-//     const serviceDetails = [];
-//
-//     for (const serviceId of serviceIdsList) {
-//
-//       let serviceRow = await client.query(
-//           `SELECT
-//           vs.vendor_service_id,
-//           vs.service_id,
-//           vs.price,
-//           sm.service_name,
-//           sm.default_duration_minutes
-//          FROM vendor_services vs
-//          JOIN services_master sm ON sm.service_id = vs.service_id
-//          WHERE (vs.vendor_service_id = $1 OR vs.service_id = $1)
-//            AND vs.vendor_id = $2
-//            AND vs.status = 'active'
-//          LIMIT 1`,
-//           [serviceId, vendor_id]
-//       );
-//
-//       if (!serviceRow.rows.length) {
-//         await client.query('ROLLBACK');
-//         return res.status(400).json({
-//           success: false,
-//           message: `Service ${serviceId} not found for this vendor`,
-//         });
-//       }
-//
-//       const service = serviceRow.rows[0];
-//       totalPrice += Number(service.price);
-//       totalDuration += Number(service.default_duration_minutes || 30);
-//       serviceDetails.push(service);
-//     }
-//
-//     const bookingResult = await client.query(
-//         `INSERT INTO bookings (
-//         user_id,
-//         vendor_id,
-//         booking_date,
-//         booking_time,
-//         total_amount,
-//         booking_status,
-//         payment_method,
-//         payment_status,
-//         customer_notes,
-//         created_at,
-//         updated_at,
-//         status
-//       ) VALUES (
-//         $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), 'active'
-//       )
-//       RETURNING booking_id`,
-//         [
-//           customerId,
-//           vendor_id,
-//           booking_date,
-//           timeSlot,
-//           totalPrice,
-//           'confirmed',
-//           payment_method || 'cash',
-//           'pending',
-//           notes ? [notes] : [],
-//         ]
-//     );
-//
-//     const bookingId = bookingResult.rows[0].booking_id;
-//
-//     let currentStartTime = timeSlot;
-//
-//     for (const service of serviceDetails) {
-//
-//       const [hours, minutes] = currentStartTime.split(':').map(Number);
-//       const startMinutes = hours * 60 + minutes;
-//       const endMinutes = startMinutes + Number(service.default_duration_minutes || 30);
-//       const endHours = Math.floor(endMinutes / 60);
-//       const endMins = endMinutes % 60;
-//
-//       const endTime = `${String(endHours).padStart(2, '0')}:${String(endMins).padStart(2, '0')}`;
-//
-//       await client.query(
-//           `INSERT INTO booking_services (
-//           booking_id,
-//           service_id,
-//           service_name,
-//           service_price,
-//           start_time,
-//           end_time,
-//           duration_minutes,
-//           created_at,
-//           status
-//         ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), 'active')`,
-//           [
-//             bookingId,
-//             service.service_id,
-//             service.service_name,
-//             service.price,
-//             currentStartTime,
-//             endTime,
-//             service.default_duration_minutes,
-//           ]
-//       );
-//
-//       currentStartTime = endTime;
-//     }
-//
-//     await client.query('COMMIT');
-//
-//     const bookingData = await client.query(
-//         `
-//       SELECT
-//         b.booking_id,
-//         b.user_id AS customer_id,
-//         b.vendor_id,
-//         vsd.shop_id,
-//         TO_CHAR(b.booking_date, 'YYYY-MM-DD') AS booking_date,
-//         b.booking_time AS time_slot,
-//         b.booking_status AS status,
-//         b.payment_status,
-//         b.payment_method,
-//         CAST(b.total_amount AS DECIMAL(10,2)) AS total_price,
-//         $1::INTEGER AS total_duration,
-//         cp.name AS customer_name,
-//         cu.phone_number AS customer_phone,
-//         vsd.shop_name,
-//         TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
-//       FROM bookings b
-//       JOIN vendor_shop_details vsd ON vsd.user_id = b.vendor_id
-//       JOIN users cu ON cu.user_id = b.user_id
-//       LEFT JOIN user_profiles cp
-//         ON cp.user_id = cu.user_id AND cp.is_current = true
-//       WHERE b.booking_id = $2
-//       `,
-//         [totalDuration, bookingId]
-//     );
-//
-//     const servicesArray = serviceDetails.map(s => ({
-//       service_id: s.service_id,
-//       service_name: s.service_name,
-//       price: Number(s.price),
-//       duration: Number(s.default_duration_minutes),
-//     }));
-//
-//     const result = {
-//       ...bookingData.rows[0],
-//       services: servicesArray,
-//     };
-//
-//     return res.status(201).json({
-//       success: true,
-//       message: 'Booking created successfully.',
-//       data: result,
-//     });
-//
-//   } catch (error) {
-//
-//     await client.query('ROLLBACK');
-//     console.error(error);
-//
-//     return res.status(500).json({
-//       success: false,
-//       message: 'Internal server error',
-//     });
-//
-//   } finally {
-//     client.release();
-//   }
-// };
-
+// Get customer bookings
 const getMyBookings = async (req, res) => {
   try {
     const customerId = req.user.userId;
     const { status, page = 1, limit = 100 } = req.query;
-    const offset = (page - 1) * limit;
-
-    console.log('📋 Fetching bookings for customer:', customerId);
-    console.log('Status filter:', status);
-    console.log('Page:', page, 'Limit:', limit);
-
-    // ✅ Main query - Fixed JOIN conditions
-    let query = `SELECT 
-    b.booking_id,
-    b.user_id AS customer_id,
-    b.vendor_id,
-    vsd.shop_id,
-    TO_CHAR(b.booking_date, 'YYYY-MM-DD') AS booking_date,
-    b.booking_time AS time_slot,
-    CAST(b.total_amount AS DECIMAL(10,2)) AS total_price,
-    b.booking_status AS status,
-    b.payment_status,
-    b.payment_method,
-    cp.name AS customer_name,
-    cu.phone_number AS customer_phone,
-    vsd.shop_name,
-    TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
-    
-    COALESCE(
-      (SELECT SUM(bs.duration_minutes)
-       FROM booking_services bs
-       WHERE bs.booking_id = b.booking_id AND bs.status = 'active'),
-      0
-    ) AS total_duration,
-    
-    (
-      SELECT COALESCE(
-        (SELECT json_agg(svc)
-         FROM (
-           SELECT 
-             json_build_object(
-               'service_id', bs.service_id,
-               'service_name', bs.service_name,
-               'price', CAST(bs.service_price AS DECIMAL(10,2)),
-               'duration', bs.duration_minutes,
-               'start_time', bs.start_time::TEXT,
-               'end_time', bs.end_time::TEXT
-             ) AS svc
-           FROM booking_services bs
-           WHERE bs.booking_id = b.booking_id 
-             AND bs.status = 'active'
-           ORDER BY bs.start_time
-         ) ordered_services
-        ),
-        '[]'::json
-      )
-    ) AS services
-
-  FROM bookings b
-  INNER JOIN vendor_shop_details vsd 
-    ON vsd.user_id = b.vendor_id
-  INNER JOIN users cu 
-    ON cu.user_id = b.user_id
-  LEFT JOIN user_profiles cp 
-    ON cp.user_id = cu.user_id AND cp.is_current = true
-
-  WHERE b.user_id = $1
-    AND b.booking_status != 'deleted'
-    `;
-
-    const params = [customerId];
-    let paramCount = 2;
-
-    // Add status filter if provided
-    if (status) {
-      query += ` AND b.booking_status = $${paramCount}`;
-      params.push(status);
-      paramCount++;
-    }
-
-    console.log('Query params:', params);
-
-    // Get total count for pagination
-    const countQuery = `
-      SELECT COUNT(*) 
-      FROM bookings b
-      WHERE b.user_id = $1 
-        AND b.status = 'active'
-      ${status ? `AND b.booking_status = $${params.length > 1 ? 2 : 1}` : ''}
-    `;
-
-    const countResult = await db.query(
-        countQuery,
-        status ? [customerId, status] : [customerId]
-    );
-    const total = parseInt(countResult.rows[0].count, 10);
-
-    console.log('Total bookings found:', total);
-
-    // Add pagination
-    query += `
-      ORDER BY b.booking_date DESC, b.booking_time DESC
-      LIMIT $${paramCount} OFFSET $${paramCount + 1}
-    `;
-    params.push(parseInt(limit), parseInt(offset));
-
-    console.log('Final query params:', params);
-
-    // Execute query
-    const result = await db.query(query, params);
-
-    console.log('Bookings retrieved:', result.rows.length);
+    const data = await loadCustomerBookings(customerId, { status, page, limit });
 
     return res.json({
       success: true,
-      message: result.rows.length > 0
+      message: data.bookings.length > 0
           ? 'Bookings loaded successfully'
           : 'No bookings found',
-      data: {
-        bookings: result.rows,
-        pagination: {
-          total,
-          page: parseInt(page, 10),
-          limit: parseInt(limit, 10),
-          totalPages: Math.ceil(total / limit),
-        },
-      },
+      data
     });
 
   } catch (error) {
@@ -1482,20 +737,7 @@ const addReview = async (req, res) => {
 // Get all categories
 const getAllCategories = async (req, res) => {
   try {
-    const result = await db.query(
-        `SELECT 
-        category_id,
-        category_name,
-        description,
-        icon,
-        color,
-        display_order,
-        (SELECT COUNT(*) FROM services_master 
-         WHERE category = sc.category_name AND status = 'active') as services_count
-      FROM service_categories sc
-      WHERE status = 'active' AND is_active = true
-      ORDER BY display_order ASC, category_name ASC`
-    );
+    const result = await listCustomerCategories();
 
     res.json({
       success: true,
@@ -1518,20 +760,7 @@ const getServicesByCategory = async (req, res) => {
   try {
     const { category } = req.params;
 
-    const result = await db.query(
-        `SELECT 
-        service_id,
-        service_name,
-        service_description as description,
-        default_duration_minutes as duration_minutes,
-        base_price,
-        category,
-        image_url
-      FROM services_master
-      WHERE category = $1 AND status = 'active' AND is_available = true
-      ORDER BY service_name ASC`,
-        [category]
-    );
+    const result = await listServicesByCategory(category);
 
     res.json({
       success: true,
@@ -1558,39 +787,12 @@ const getNotifications = async (req, res) => {
   try {
     const userId = req.user.userId;
     const { page = 1, limit = 20 } = req.query;
-    const offset = (page - 1) * limit;
-
-    const result = await db.query(
-        `SELECT * FROM notifications 
-       WHERE user_id = $1 
-       ORDER BY created_at DESC 
-       LIMIT $2 OFFSET $3`,
-        [userId, limit, offset]
-    );
-
-    const total = await db.query(
-        'SELECT COUNT(*) FROM notifications WHERE user_id = $1',
-        [userId]
-    );
-
-    const unreadCount = await db.query(
-        'SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND is_read = false',
-        [userId]
-    );
+    const data = await loadNotifications(userId, page, limit);
 
     res.json({
       success: true,
       message: "Loaded",
-      data: {
-        notifications: result.rows,
-        unread_count: parseInt(unreadCount.rows[0].count),
-        pagination: {
-          total: parseInt(total.rows[0].count),
-          page: parseInt(page),
-          limit: parseInt(limit),
-          totalPages: Math.ceil(parseInt(total.rows[0].count) / limit)
-        }
-      }
+      data
     });
 
   } catch (error) {

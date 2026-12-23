@@ -3,9 +3,10 @@ const { getISTDateString, getISTDateParts } = require('../config/istDateTime');
 const { notifyUser } = require('../services/userNotificationService');
 const bcrypt = require('bcryptjs');
 const db = require('../config/database');
+const { loadAdminDashboardStats } = require('../services/adminDashboardService');
 const multer = require('multer');
 const {
-  usesSupabase, photoUpload, writePhoto, discardPhotos,
+  MAX_SHOP_IMAGES, usesSupabase, photoUpload, writePhoto, discardPhotos,
   documentUpload, writeDocument, readableDocument, discardDocuments
 } = require('../services/shopImageStorage');
 const path = require('path');
@@ -27,146 +28,8 @@ const {
 // ============================================
 const getDashboardStats = async (req, res) => {
   try {
-    const today = getISTDateString();
-
-    // User Statistics by Type (using 'role' column, not user_type)
-    const userStats = await db.query(`
-      SELECT 
-        user_type as user_type,
-        COUNT(*) as count
-      FROM users 
-      WHERE status = 'active'
-      GROUP BY user_type
-    `);
-
-    // Overall Booking Statistics (using 'status' column, not deleted_at)
-    const bookingStats = await db.query(`
-      SELECT 
-        COUNT(*) as total_bookings,
-        COUNT(CASE WHEN booking_status = 'completed' THEN 1 END) as completed_bookings,
-        COUNT(CASE WHEN booking_status = 'cancelled' THEN 1 END) as cancelled_bookings,
-        COUNT(CASE WHEN booking_status = 'confirmed' THEN 1 END) as pending_bookings,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN total_amount ELSE 0 END), 0) as total_revenue
-      FROM bookings 
-      WHERE status = 'active'
-    `);
-
-    // Today's Statistics (fixed - separate queries for bookings and users)
-    const todayBookingStats = await db.query(`
-      SELECT 
-        COUNT(*) as bookings,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN total_amount ELSE 0 END), 0) as revenue,
-        COUNT(CASE WHEN booking_status = 'completed' THEN 1 END) as completed,
-        COUNT(CASE WHEN booking_status = 'cancelled' THEN 1 END) as cancelled
-      FROM bookings
-      WHERE created_at::date = $1 AND status = 'active'
-    `, [today]);
-
-    const todayUserStats = await db.query(`
-      SELECT 
-        COUNT(CASE WHEN user_type = 'CUSTOMER' THEN 1 END) as new_customers,
-        COUNT(CASE WHEN user_type = 'VENDOR' THEN 1 END) as new_vendors
-      FROM users
-      WHERE created_at::date = $1 AND status = 'active'
-    `, [today]);
-
-    // Combine today's stats
-    const todayStats = {
-      ...todayBookingStats.rows[0],
-      ...todayUserStats.rows[0]
-    };
-
-    // Pending Vendors (using verification_status, not is_approved)
-    const pendingVendors = await db.query(`
-      SELECT COUNT(DISTINCT u.user_id) as count
-      FROM users u
-      LEFT JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
-      WHERE u.user_type = 'VENDOR' 
-        AND u.status = 'active'
-        AND (vsd.verification_status = 'pending' OR vsd.verification_status IS NULL)
-    `);
-
-    // Recent Users (last 10) - using is_current for user_profiles
-    const recentUsers = await db.query(`
-      SELECT 
-        u.user_id,
-        up.name,
-        u.user_type,
-        u.created_at
-      FROM users u
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-      WHERE u.status = 'active'
-      ORDER BY u.created_at DESC
-      LIMIT 10
-    `);
-
-    // Recent Bookings (last 10) - using status = 'active'
-    const recentBookings = await db.query(`
-      SELECT 
-        b.booking_id,
-        b.booking_date,
-        b.total_amount,
-        b.booking_status,
-        b.payment_status,
-        b.created_at,
-        cu.email as customer_email,
-        cup.name as customer_name,
-        v.email as vendor_email,
-        vup.name as vendor_name,
-        vsd.shop_name
-      FROM bookings b
-      JOIN users cu ON b.user_id = cu.user_id
-      LEFT JOIN user_profiles cup ON cu.user_id = cup.user_id AND cup.is_current = true
-      JOIN users v ON b.vendor_id = v.user_id
-      LEFT JOIN user_profiles vup ON v.user_id = vup.user_id AND vup.is_current = true
-      LEFT JOIN vendor_shop_details vsd ON v.user_id = vsd.user_id
-      WHERE b.status = 'active'
-      ORDER BY b.created_at DESC
-      LIMIT 10
-    `);
-
-    // Monthly Revenue Trend (last 6 months) - using status = 'active'
-    const monthlyRevenue = await db.query(`
-      SELECT 
-        TO_CHAR(booking_date, 'Mon YYYY') as month,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN total_amount ELSE 0 END), 0) as revenue,
-        COUNT(*) as bookings
-      FROM bookings
-      WHERE status = 'active'
-        AND booking_date >= CURRENT_DATE - INTERVAL '6 months'
-      GROUP BY TO_CHAR(booking_date, 'YYYY-MM'), TO_CHAR(booking_date, 'Mon YYYY')
-      ORDER BY TO_CHAR(booking_date, 'YYYY-MM') DESC
-      LIMIT 6
-    `);
-
-    // Service Categories Count - using status = 'active'
-    const categoriesCount = await db.query(`
-      SELECT COUNT(*) as count
-      FROM service_categories
-      WHERE status = 'active'
-    `);
-
-    // Services Count - using status = 'active'
-    const servicesCount = await db.query(`
-      SELECT COUNT(*) as count
-      FROM services_master
-      WHERE status = 'active'
-    `);
-
-    res.json({
-      success: true,
-      data: {
-        userStats: userStats.rows,
-        bookingStats: bookingStats.rows[0],
-        todayStats: todayStats,
-        pendingVendors: Number(pendingVendors.rows[0]?.count || 0),
-        recentUsers: recentUsers.rows,
-        recentBookings: recentBookings.rows,
-        monthlyRevenue: monthlyRevenue.rows,
-        categoriesCount: Number(categoriesCount.rows[0]?.count || 0),
-        servicesCount: Number(servicesCount.rows[0]?.count || 0),
-      },
-    });
+    const data = await loadAdminDashboardStats();
+    res.json({ success: true, data });
   } catch (error) {
     console.error('Dashboard stats error:', error);
     res.status(500).json({
@@ -378,10 +241,16 @@ const updateUserStatus = async (req, res) => {
       });
     }
 
-    await db.query(
-        `UPDATE users SET status = $1, updated_at = NOW() WHERE user_id = $2`,
+    const updated = await db.query(
+        `UPDATE users SET status = $1, updated_at = NOW(),
+         session_version = session_version + CASE
+           WHEN $1 IN ('inactive', 'suspended') AND status IS DISTINCT FROM $1 THEN 1 ELSE 0 END
+         WHERE user_id = $2 RETURNING user_id`,
         [status, userId]
     );
+    if (!updated.rows.length) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
     // ── Send deactivation notification ──────────────────────────────
     if (status === 'inactive') {
@@ -869,64 +738,6 @@ const updateDocumentVerification = async (req, res) => {
   }
 };
 
-// Get dashboard statistics
-// const getDashboardStats = async (req, res) => {
-//   try {
-//     // Total users by type
-//     const userStats = await db.query(`
-//       SELECT user_type, COUNT(*) as count
-//       FROM users
-//       WHERE status = 'active'
-//       GROUP BY user_type
-//     `);
-//
-//     // Pending vendor verifications
-//     const pendingVendors = await db.query(`
-//       SELECT COUNT(*) as count
-//       FROM vendor_shop_details
-//       WHERE verification_status = 'pending'
-//     `);
-//
-//     // Total bookings
-//     const bookingStats = await db.query(`
-//       SELECT
-//         COUNT(*) as total_bookings,
-//         SUM(CASE WHEN booking_status = 'completed' THEN 1 ELSE 0 END) as completed_bookings,
-//         SUM(CASE WHEN booking_status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_bookings,
-//         COALESCE(SUM(total_amount), 0) as total_revenue
-//       FROM bookings
-//       WHERE deleted_at IS NULL
-//     `);
-//
-//     // Recent activity
-//     const recentUsers = await db.query(`
-//       SELECT u.user_id, up.name, u.user_type, u.created_at
-//       FROM users u
-//       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-//       ORDER BY u.created_at DESC
-//       LIMIT 5
-//     `);
-//
-//     res.json({
-//       success: true,
-//       data: {
-//         userStats: userStats.rows,
-//         pendingVendors: parseInt(pendingVendors.rows[0].count),
-//         bookingStats: bookingStats.rows[0],
-//         recentUsers: recentUsers.rows
-//       }
-//     });
-//
-//   } catch (error) {
-//     console.error('Get dashboard stats error:', error);
-//     res.status(500).json({
-//       success: false,
-//       message: 'Error fetching dashboard statistics.',
-//       error: error.message
-//     });
-//   }
-// };
-
 // Configure storage
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
@@ -1205,7 +1016,6 @@ const uploadShopProfileImage = [
         });
       }
       
-      const imageUrl = await writePhoto(req.file, id, pendingKeys);
       
       client = await db.pool.connect();
       await client.query('BEGIN');
@@ -1230,6 +1040,17 @@ const uploadShopProfileImage = [
           AND status = 'active'
       `, [id]);
       
+      const photoCount = await client.query(
+        `SELECT COUNT(*) AS count FROM vendor_documents
+         WHERE vendor_id = $1 AND document_type IN ('shop_profile_image', 'shop_gallery_image') AND status = 'active'`,
+        [id]
+      );
+      if (Number(photoCount.rows[0].count) >= MAX_SHOP_IMAGES) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Maximum ' + MAX_SHOP_IMAGES + ' shop images allowed.' });
+      }
+      const imageUrl = await writePhoto(req.file, id, pendingKeys);
+
       const result = await client.query(`
         INSERT INTO vendor_documents (
           vendor_id, document_url, document_type, is_primary, 
@@ -1266,7 +1087,7 @@ const uploadShopProfileImage = [
 ];
 
 const uploadShopGalleryImages = [
-  photoUpload(upload.array('images', 10), true),
+  photoUpload(upload.array('images', MAX_SHOP_IMAGES), true),
   async (req, res) => {
     let client;
     const pendingKeys = [];
@@ -1284,10 +1105,6 @@ const uploadShopGalleryImages = [
         });
       }
       
-      const imageUrls = [];
-      for (const file of req.files) {
-        imageUrls.push(await writePhoto(file, id, pendingKeys));
-      }
 
       client = await db.pool.connect();
       await client.query('BEGIN');
@@ -1308,20 +1125,25 @@ const uploadShopGalleryImages = [
         SELECT COUNT(*) as count 
         FROM vendor_documents 
         WHERE vendor_id = $1 
-          AND document_type = 'shop_gallery_image' 
+          AND document_type IN ('shop_profile_image', 'shop_gallery_image')
           AND status = 'active'
       `, [id]);
       
       const total = parseInt(currentCount.rows[0].count) + req.files.length;
       
-      if (total > 10) {
+      if (total > MAX_SHOP_IMAGES) {
         await client.query('ROLLBACK');
         return res.status(400).json({
           success: false,
-          message: `Maximum 10 gallery images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
+          message: `Maximum ${MAX_SHOP_IMAGES} shop images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
         });
       }
       
+      const imageUrls = [];
+      for (const file of req.files) {
+        imageUrls.push(await writePhoto(file, id, pendingKeys));
+      }
+
       const results = [];
       for (const [index, imageUrl] of imageUrls.entries()) {
         const isPrimary = index === 0 && currentCount.rows[0].count === '0';
@@ -1521,7 +1343,7 @@ const uploadVendorDocument = [
         });
       }
       
-      if (usesSupabase() && ['shop_profile_image', 'shop_gallery_image'].includes(document_type)) {
+      if (['shop_profile_image', 'shop_gallery_image'].includes(document_type)) {
         return res.status(400).json({ success: false, message: 'Use the shop image upload endpoint.' });
       }
       const documentUrl = await writeDocument(req.file, id, pendingKeys);
@@ -1645,7 +1467,7 @@ const getAllServices = async (req, res) => {
     
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     
-    const countQuery = `SELECT COUNT(*) FROM services_master ${whereClause}`;
+    const countQuery = `SELECT COUNT(*) AS count, COUNT(*) FILTER (WHERE is_available = true) AS available_count, COUNT(*) FILTER (WHERE is_available = false) AS unavailable_count FROM services_master ${whereClause}`;
     const countResult = await db.query(countQuery, queryParams);
     const total = parseInt(countResult.rows[0].count);
 
@@ -1684,6 +1506,10 @@ const getAllServices = async (req, res) => {
       success: true,
       data: {
         services: services.rows,
+        summary: {
+          available: Number(countResult.rows[0].available_count || 0),
+          unavailable: Number(countResult.rows[0].unavailable_count || 0),
+        },
         pagination: {
           page: parseInt(page),
           limit: parseInt(limit),
@@ -2098,7 +1924,7 @@ const getAllCategories = async (req, res) => {
     
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     
-    const countQuery = `SELECT COUNT(*) FROM service_categories sc ${whereClause}`;
+    const countQuery = `SELECT COUNT(*) AS count, COUNT(*) FILTER (WHERE sc.is_active = true) AS active_count, COUNT(*) FILTER (WHERE sc.is_active = false) AS inactive_count FROM service_categories sc ${whereClause}`;
     const countResult = await db.query(countQuery, queryParams);
     const total = parseInt(countResult.rows[0].count);
     
@@ -2122,6 +1948,10 @@ const getAllCategories = async (req, res) => {
       success: true,
       data: {
         categories: categories.rows,
+        summary: {
+          active: Number(countResult.rows[0].active_count || 0),
+          inactive: Number(countResult.rows[0].inactive_count || 0),
+        },
         pagination: {
           page: parseInt(page),
           limit: parseInt(limit),
@@ -2486,7 +2316,10 @@ const getAllBookings = async (req, res) => {
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     
     const countQuery = `
-      SELECT COUNT(*) 
+      SELECT COUNT(*) AS count,
+        COUNT(*) FILTER (WHERE b.booking_status = 'confirmed') AS confirmed_count,
+        COUNT(*) FILTER (WHERE b.booking_status = 'completed') AS completed_count,
+        COUNT(*) FILTER (WHERE b.booking_status = 'cancelled') AS cancelled_count
       FROM bookings b
       LEFT JOIN users cu ON b.user_id = cu.user_id
       LEFT JOIN user_profiles cup ON cu.user_id = cup.user_id AND cup.is_current = true
@@ -2530,6 +2363,11 @@ const getAllBookings = async (req, res) => {
       success: true,
       data: {
         bookings: bookings.rows,
+        summary: {
+          confirmed: Number(countResult.rows[0].confirmed_count || 0),
+          completed: Number(countResult.rows[0].completed_count || 0),
+          cancelled: Number(countResult.rows[0].cancelled_count || 0),
+        },
         pagination: {
           page: parseInt(page),
           limit: parseInt(limit),
@@ -2684,7 +2522,7 @@ const createBooking = async (req, res) => {
       });
     }
     
-    if (vendorCheck.rows[0].verification_status !== 'approved') {
+    if (!['approved', 'partially_approved'].includes(vendorCheck.rows[0].verification_status)) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
@@ -3189,7 +3027,10 @@ const sendNotification = async (req, res) => {
       success: true,
       message: `Notification sent successfully to ${recipientUsers.length} recipient(s)`,
       data: {
-        recipients_count: recipientUsers.length
+        recipients_count: recipientUsers.length,
+        tokens_found: tokensFound,
+        pushes_sent: pushesSent,
+        pushes_failed: pushesFailed
       }
     });
 

@@ -19,7 +19,6 @@ router.get('/dashboard/stats', adminController.getDashboardStats);
 
 router.get('/users', adminController.getAllUsers);
 router.get('/users/:id', adminController.getUserById);
-router.put('/users/:id/status', adminController.updateUserStatus);
 router.put('/users/:userId/status', adminController.updateUserStatus);
 router.delete('/users/:id', adminController.deleteUser);
 

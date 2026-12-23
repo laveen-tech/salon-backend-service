@@ -24,8 +24,11 @@ const buildApp = (...middlewares) => {
   return app;
 };
 
-const makeToken = (userId = 1, userType = 'CUSTOMER', deviceId = 'dev-123') =>
-  jwt.sign({ userId, userType, deviceId }, JWT_SECRET, { expiresIn: '1d' });
+let testRole;
+const makeToken = (userId = 1, userType = 'CUSTOMER', deviceId = 'dev-123') => {
+  testRole = userType;
+  return jwt.sign({ userId, userType, deviceId }, JWT_SECRET, { expiresIn: '1d' });
+};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // verifyToken
@@ -37,7 +40,7 @@ describe('Middleware: verifyToken', () => {
   test('should allow request with a valid JWT token', async () => {
     // Arrange
     const token = makeToken(1, 'CUSTOMER', 'dev-123');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     // Act
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
@@ -83,7 +86,7 @@ describe('Middleware: verifyToken', () => {
   test('should return 401 SESSION_EXPIRED when device_id does not match stored value', async () => {
     // Token says device-A but DB has device-B
     const token = makeToken(1, 'CUSTOMER', 'device-A');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-B' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-B', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app)
       .get('/test')
@@ -97,12 +100,13 @@ describe('Middleware: verifyToken', () => {
     // Token without deviceId — device check should be skipped
     const token = jwt.sign({ userId: 1, userType: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '1d' });
 
+    db.query.mockResolvedValueOnce({ rows: [{ status: 'active', user_type: 'CUSTOMER', session_version: 0, device_id: null }] });
     const res = await request(app)
       .get('/test')
       .set('Authorization', `Bearer ${token}`);
 
     expect(res.statusCode).toBe(200);
-    expect(db.query).not.toHaveBeenCalled(); // no DB call for device check
+    expect(db.query).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -115,7 +119,7 @@ describe('Middleware: isAdmin', () => {
 
   test('should allow ADMIN user through', async () => {
     const token = makeToken(1, 'ADMIN');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(200);
@@ -123,7 +127,7 @@ describe('Middleware: isAdmin', () => {
 
   test('should allow SUPERADMIN user through', async () => {
     const token = makeToken(1, 'SUPERADMIN');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(200);
@@ -131,7 +135,7 @@ describe('Middleware: isAdmin', () => {
 
   test('should reject CUSTOMER user with 403', async () => {
     const token = makeToken(1, 'CUSTOMER');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(403);
@@ -140,7 +144,7 @@ describe('Middleware: isAdmin', () => {
 
   test('should reject VENDOR user with 403', async () => {
     const token = makeToken(1, 'VENDOR');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(403);
@@ -156,7 +160,7 @@ describe('Middleware: isSuperAdmin', () => {
 
   test('should allow SUPERADMIN user through', async () => {
     const token = makeToken(1, 'SUPERADMIN');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(200);
@@ -164,7 +168,7 @@ describe('Middleware: isSuperAdmin', () => {
 
   test('should reject ADMIN (non-super) with 403', async () => {
     const token = makeToken(1, 'ADMIN');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(403);
@@ -180,7 +184,7 @@ describe('Middleware: isVendor', () => {
 
   test('should allow VENDOR user through', async () => {
     const token = makeToken(2, 'VENDOR');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(200);
@@ -188,7 +192,7 @@ describe('Middleware: isVendor', () => {
 
   test('should reject CUSTOMER with 403', async () => {
     const token = makeToken(1, 'CUSTOMER');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(403);
@@ -204,7 +208,7 @@ describe('Middleware: isCustomer', () => {
 
   test('should allow CUSTOMER user through', async () => {
     const token = makeToken(1, 'CUSTOMER');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(200);
@@ -212,7 +216,7 @@ describe('Middleware: isCustomer', () => {
 
   test('should reject VENDOR with 403', async () => {
     const token = makeToken(2, 'VENDOR');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-123', status: 'active', user_type: testRole, session_version: 0 }] });
 
     const res = await request(app).get('/test').set('Authorization', `Bearer ${token}`);
     expect(res.statusCode).toBe(403);

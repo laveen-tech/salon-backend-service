@@ -1,8 +1,12 @@
 const { reservationError, lockDay, overlaps, SLOT_INTERVAL } = require('../services/slotService');
 const db = require('../config/database');
+const { listVendorMasterServices, listVendorServices } = require('../repositories/serviceCatalogueRepository');
+const { loadNotifications } = require('../services/notificationQueryService');
+const { loadVendorBookings } = require('../services/bookingHistoryService');
+const { getVendorDashboardStats } = require('../services/vendorDashboardService');
 const multer = require('multer');
 const {
-  usesSupabase, photoUpload, writePhoto, discardPhotos,
+  MAX_SHOP_IMAGES, usesSupabase, photoUpload, writePhoto, discardPhotos,
   documentUpload, writeDocument, readableDocument, discardDocuments
 } = require('../services/shopImageStorage');
 const path = require('path');
@@ -503,19 +507,7 @@ const updateShopCapacity = async (req, res) => {
 // Get all services from master
 const getAllServicesMaster = async (req, res) => {
   try {
-    const result = await db.query(
-        `SELECT
-        service_id,
-        service_name,
-        service_description AS description,
-        default_duration_minutes AS duration_minutes,
-        service_type,
-        status
-      FROM services_master
-      WHERE status = 'active'
-        AND deleted_at IS NULL
-      ORDER BY service_name`
-    );
+    const result = await listVendorMasterServices();
 
     res.json({
       success: true,
@@ -541,27 +533,7 @@ const getVendorServices = async (req, res) => {
   try {
     const vendorId = req.user.userId;
 
-    const result = await db.query(
-        `SELECT 
-        vs.vendor_service_id,
-        vs.service_id,
-        vs.vendor_id,
-        sm.service_name,
-        sm.service_description as description,
-        vs.price,
-        sm.default_duration_minutes as duration_minutes,
-        sm.category,
-        vs.is_available,
-        sm.image_url,
-        vs.created_at
-      FROM vendor_services vs
-      INNER JOIN services_master sm ON vs.service_id = sm.service_id
-      WHERE vs.vendor_id = $1 
-        AND vs.status = 'active' 
-        AND sm.status = 'active'
-      ORDER BY sm.category, sm.service_name`,
-        [vendorId]
-    );
+    const result = await listVendorServices(vendorId);
 
     res.json({
       success: true,
@@ -1015,82 +987,12 @@ const getVendorBookings = async (req, res) => {
       limit = 100
     } = req.query;
 
-    const offset = (page - 1) * limit;
-
-    let query = `
-      SELECT
-        b.*,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone,
-        COALESCE(u.email) as customer_email,
-        (SELECT COUNT(*) FROM booking_services bs
-         WHERE bs.booking_id = b.booking_id AND bs.status = 'active') as services_count,
-        COALESCE(
-          (SELECT json_agg(json_build_object(
-            'service_name', bs2.service_name,
-            'price', bs2.service_price,
-            'duration_minutes', bs2.duration_minutes
-          ))
-           FROM booking_services bs2
-           WHERE bs2.booking_id = b.booking_id AND bs2.status = 'active'),
-          '[]'::json
-        ) as services
-      FROM bookings b
-      LEFT JOIN users u ON b.user_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-      WHERE b.vendor_id = $1 AND b.status = 'active'
-    `;
-
-    const params = [vendorId];
-    let paramCount = 2;
-
-    if (status) {
-      query += ` AND b.booking_status = $${paramCount}`;
-      params.push(status);
-      paramCount++;
-    }
-
-    if (booking_date) {
-      query += ` AND b.booking_date = $${paramCount}`;
-      params.push(booking_date);
-      paramCount++;
-    } else {
-      if (date_from) {
-        query += ` AND b.booking_date >= $${paramCount}`;
-        params.push(date_from);
-        paramCount++;
-      }
-
-      if (date_to) {
-        query += ` AND b.booking_date <= $${paramCount}`;
-        params.push(date_to);
-        paramCount++;
-      }
-    }
-
-    // Count total
-    const countQuery = `SELECT COUNT(*) FROM (${query}) as total_count`;
-    const countResult = await db.query(countQuery, params);
-    const total = parseInt(countResult.rows[0].count);
-
-    // Add pagination
-    query += ` ORDER BY b.booking_date DESC, b.booking_time DESC LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
-    params.push(limit, offset);
-
-    const result = await db.query(query, params);
+    const data = await loadVendorBookings(vendorId, { status, date_from, date_to, booking_date, page, limit });
 
     res.json({
       success: true,
       message: 'Bookings retrieved successfully.',
-      data: {
-        bookings: result.rows,
-        pagination: {
-          total,
-          page: parseInt(page),
-          limit: parseInt(limit),
-          totalPages: Math.ceil(total / limit)
-        }
-      }
+      data
     });
 
   } catch (error) {
@@ -1435,336 +1337,6 @@ const completeBooking = async (req, res) => {
   }
 };
 
-// // Accept booking
-// const acceptBooking = async (req, res) => {
-//   try {
-//     const vendorId = req.user.userId;
-//     const { bookingId } = req.params;
-//     const { customer_notes } = req.body;
-//
-//     // Check if booking belongs to vendor and is pending
-//     const booking = await db.query(
-//         `SELECT booking_id, user_id, booking_status
-//        FROM bookings
-//        WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
-//         [bookingId, vendorId]
-//     );
-//
-//     if (booking.rows.length === 0) {
-//       return res.status(404).json({
-//         success: false,
-//         message: 'Booking not found.'
-//       });
-//     }
-//
-//     if (booking.rows[0].booking_status !== 'pending' && booking.rows[0].booking_status !== 'confirmed') {
-//       return res.status(400).json({
-//         success: false,
-//         message: `Cannot accept booking with status: ${booking.rows[0].booking_status}`
-//       });
-//     }
-//
-//     // Update booking status
-//     const result = await db.query(
-//         `UPDATE bookings
-//        SET booking_status = 'confirmed',
-//            customer_notes = $1,
-//            updated_at = NOW()
-//        WHERE booking_id = $2
-//        RETURNING *`,
-//         [customer_notes, bookingId]
-//     );
-//
-//     // Send notification to customer
-//     if (booking.rows[0].customer_id) {
-//       try {
-//         const customerFCM = await db.query(
-//             'SELECT fcm_token FROM user_profiles WHERE user_id = $1 AND is_current = true',
-//             [booking.rows[0].customer_id]
-//         );
-//
-//         if (customerFCM.rows[0]?.fcm_token) {
-//           await admin.messaging().send({
-//             token: customerFCM.rows[0].fcm_token,
-//             notification: {
-//               title: 'Booking Confirmed',
-//               body: 'Your booking has been confirmed by the vendor'
-//             },
-//             data: {
-//               type: 'booking_confirmed',
-//               booking_id: bookingId.toString()
-//             }
-//           });
-//
-//             _notifyCustomerBookingUpdate({
-//     customerId: bookingRow.rows[0].user_id,
-//     bookingId:  bookingId,
-//     status:     'confirmed',
-//     vendorNotes: vendorNotes,
-//     shopName:   shopRow.rows[0]?.shop_name,
-//   }).catch(err => console.error('Notify failed:', err.message));
-//         }
-//       } catch (notifError) {
-//         console.error('Notification error:', notifError);
-//       }
-//     }
-//
-//     res.json({
-//       success: true,
-//       message: 'Booking accepted successfully.',
-//       data: result.rows[0]
-//     });
-//
-//   } catch (error) {
-//     console.error('Accept booking error:', error);
-//     res.status(500).json({
-//       success: false,
-//       message: 'Error accepting booking.',
-//       error: error.message
-//     });
-//   }
-// };
-//
-// // Reject booking
-// const rejectBooking = async (req, res) => {
-//   try {
-//     const vendorId = req.user.userId;
-//     const { bookingId } = req.params;
-//     const { rejection_reason } = req.body;
-//
-//     if (!rejection_reason) {
-//       return res.status(400).json({
-//         success: false,
-//         message: 'Rejection reason is required.'
-//       });
-//     }
-//
-//     // Check if booking belongs to vendor
-//     const booking = await db.query(
-//         `SELECT booking_id, user_id, booking_status
-//        FROM bookings
-//        WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
-//         [bookingId, vendorId]
-//     );
-//
-//     if (booking.rows.length === 0) {
-//       return res.status(404).json({
-//         success: false,
-//         message: 'Booking not found.'
-//       });
-//     }
-//
-//     if (booking.rows[0].booking_status === 'cancelled') {
-//       return res.status(400).json({
-//         success: false,
-//         message: 'Booking is already cancelled.'
-//       });
-//     }
-//
-//     if (booking.rows[0].booking_status === 'completed') {
-//       return res.status(400).json({
-//         success: false,
-//         message: 'Cannot reject completed booking.'
-//       });
-//     }
-//
-//     // Update booking
-//     const result = await db.query(
-//         `UPDATE bookings
-//        SET booking_status = 'cancelled',
-//            cancellation_reason = $1,
-//            cancelled_by = 'vendor',
-//            payment_status = CASE
-//              WHEN payment_status = 'paid' THEN 'refunded'
-//              ELSE payment_status
-//            END,
-//            updated_at = NOW()
-//        WHERE booking_id = $2
-//        RETURNING *`,
-//         [rejection_reason, bookingId]
-//     );
-//
-//     // Update vendor metrics
-//     await db.query(
-//         `UPDATE vendor_metrics
-//        SET cancelled_bookings = COALESCE(cancelled_bookings, 0) + 1,
-//            updated_at = NOW()
-//        WHERE vendor_id = $1`,
-//         [vendorId]
-//     );
-//
-//     // Send notification to customer
-//     if (booking.rows[0].customer_id) {
-//       try {
-//         const customerFCM = await db.query(
-//             'SELECT fcm_token FROM user_profiles WHERE user_id = $1 AND is_current = true',
-//             [booking.rows[0].customer_id]
-//         );
-//
-//         if (customerFCM.rows[0]?.fcm_token) {
-//           await admin.messaging().send({
-//             token: customerFCM.rows[0].fcm_token,
-//             notification: {
-//               title: 'Booking Cancelled',
-//               body: 'Your booking has been cancelled by the vendor'
-//             },
-//             data: {
-//               type: 'booking_cancelled',
-//               booking_id: bookingId.toString()
-//             }
-//           });
-//         }
-//       } catch (notifError) {
-//         console.error('Notification error:', notifError);
-//       }
-//     }
-//       _notifyCustomerBookingUpdate({
-//     customerId: bookingRow.rows[0].user_id,
-//     bookingId:  bookingId,
-//     status:     'rejected',
-//     vendorNotes: rejectionReason,
-//     shopName:   shopRow.rows[0]?.shop_name,
-//   }).catch(err => console.error('Notify failed:', err.message));
-//
-//     res.json({
-//       success: true,
-//       message: 'Booking rejected successfully.',
-//       data: result.rows[0]
-//     });
-//
-//   } catch (error) {
-//     console.error('Reject booking error:', error);
-//     res.status(500).json({
-//       success: false,
-//       message: 'Error rejecting booking.',
-//       error: error.message
-//     });
-//   }
-// };
-//
-// // Complete booking
-// const completeBooking = async (req, res) => {
-//   try {
-//     const vendorId = req.user.userId;
-//     const { bookingId } = req.params;
-//     const { customer_notes, actual_amount } = req.body;
-//
-//     // Check if booking belongs to vendor
-//     const booking = await db.query(
-//         `SELECT booking_id, user_id, booking_status, total_amount
-//        FROM bookings
-//        WHERE booking_id = $1 AND vendor_id = $2 AND status = 'active'`,
-//         [bookingId, vendorId]
-//     );
-//
-//     if (booking.rows.length === 0) {
-//       return res.status(404).json({
-//         success: false,
-//         message: 'Booking not found.'
-//       });
-//     }
-//
-//     if (booking.rows[0].booking_status !== 'confirmed') {
-//       return res.status(400).json({
-//         success: false,
-//         message: `Can only complete confirmed bookings. Current status: ${booking.rows[0].booking_status}`
-//       });
-//     }
-//
-//     // Update booking
-//     const finalAmount = actual_amount || booking.rows[0].total_amount;
-//
-//     const result = await db.query(
-//         `UPDATE bookings
-//        SET booking_status = 'completed',
-//            customer_notes = $1,
-//            total_amount = $2,
-//            payment_status = 'paid',
-//            updated_at = NOW()
-//        WHERE booking_id = $3
-//        RETURNING *`,
-//         [customer_notes, finalAmount, bookingId]
-//     );
-//
-//     // Update vendor metrics
-//     await db.query(
-//         `UPDATE vendor_metrics
-//        SET completed_bookings = COALESCE(completed_bookings, 0) + 1,
-//            total_revenue = COALESCE(total_revenue, 0) + $1,
-//            last_booking_date = CURRENT_DATE,
-//            updated_at = NOW()
-//        WHERE vendor_id = $2`,
-//         [finalAmount, vendorId]
-//     );
-//
-//     // Send notification to customer
-//     // Insert in-app notification for customer
-//     try {
-//       // Get customer user_id from booking
-//       const customerRow = await db.query(
-//           'SELECT user_id FROM bookings WHERE booking_id = $1',
-//           [bookingId]
-//       );
-//       const customerId = customerRow.rows[0]?.user_id;
-//
-//       if (customerId) {
-//         // Insert into notifications table
-//         await db.query(
-//             `INSERT INTO notifications (user_id, title, message, notification_type, is_read, created_at)
-//        VALUES ($1, $2, $3, 'booking_completed', false, NOW())`,
-//             [
-//               customerId,
-//               'Service Completed! 🎉',
-//               `Your service has been completed. We'd love to hear your feedback! Tap to rate your experience.`
-//             ]
-//         );
-//
-//         // Send FCM push notification
-//         const customerFCM = await db.query(
-//             'SELECT fcm_token FROM user_profiles WHERE user_id = $1 AND is_current = true',
-//             [customerId]
-//         );
-//
-//         if (customerFCM.rows[0]?.fcm_token) {
-//           await admin.messaging().send({
-//             token: customerFCM.rows[0].fcm_token,
-//             notification: {
-//               title: 'Service Completed! 🎉',
-//               body: `Your service is done. Tap to leave feedback!`
-//             },
-//             data: {
-//               type: 'booking_completed',
-//               booking_id: bookingId.toString()
-//             }
-//           });
-//         }
-//           _notifyCustomerBookingUpdate({
-//     customerId: bookingRow.rows[0].user_id,
-//     bookingId:  bookingId,
-//     status:     'completed',
-//     shopName:   shopRow.rows[0]?.shop_name,
-//   }).catch(err => console.error('Notify failed:', err.message));
-//       }
-//     } catch (notifError) {
-//       console.error('Notification error:', notifError);
-//     }
-//
-//     res.json({
-//       success: true,
-//       message: 'Booking completed successfully.',
-//       data: result.rows[0]
-//     });
-//
-//   } catch (error) {
-//     console.error('Complete booking error:', error);
-//     res.status(500).json({
-//       success: false,
-//       message: 'Error completing booking.',
-//       error: error.message
-//     });
-//   }
-// };
-
 // Mark customer as no-show
 const markNoShow = async (req, res) => {
   try {
@@ -2016,139 +1588,12 @@ const getDashboardStats = async (req, res) => {
   try {
     const vendorId = req.user.userId;
 
-    // Get live stats directly from bookings + reviews tables (source of truth)
-    const stats = await db.query(
-        `SELECT
-        COUNT(b.booking_id)                                                         AS total_bookings,
-        COUNT(b.booking_id) FILTER (WHERE b.booking_status = 'completed')          AS completed_bookings,
-        COUNT(b.booking_id) FILTER (WHERE b.booking_status IN ('rejected','cancelled')) AS cancelled_bookings,
-        COALESCE(SUM(b.total_amount) FILTER (WHERE b.booking_status = 'completed'), 0) AS total_revenue,
-        COALESCE((SELECT AVG(r.rating) FROM reviews r WHERE r.vendor_id = $1), 0)  AS average_rating,
-        COALESCE((SELECT COUNT(*) FROM reviews r WHERE r.vendor_id = $1), 0)       AS total_reviews
-      FROM bookings b
-      WHERE b.vendor_id = $1 AND b.status = 'active'`,
-        [vendorId]
-    );
-
-    // Keep vendor_metrics in sync
-    if (stats.rows.length > 0) {
-      const s = stats.rows[0];
-      db.query(
-          `INSERT INTO vendor_metrics (vendor_id, total_bookings, completed_bookings, cancelled_bookings, total_revenue, average_rating, total_reviews, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
-           ON CONFLICT (vendor_id) DO UPDATE SET
-             total_bookings    = EXCLUDED.total_bookings,
-             completed_bookings= EXCLUDED.completed_bookings,
-             cancelled_bookings= EXCLUDED.cancelled_bookings,
-             total_revenue     = EXCLUDED.total_revenue,
-             average_rating    = EXCLUDED.average_rating,
-             total_reviews     = EXCLUDED.total_reviews,
-             updated_at        = NOW()`,
-          [vendorId, s.total_bookings, s.completed_bookings, s.cancelled_bookings,
-            s.total_revenue, s.average_rating, s.total_reviews]
-      ).catch(e => console.warn('vendor_metrics sync warning:', e.message));
-    }
-
-    // Get today's bookings
-    const todayBookings = await db.query(
-        `SELECT 
-        b.booking_id,
-        b.booking_time,
-        b.total_amount,
-        b.booking_status,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone
-       FROM bookings b
-       LEFT JOIN users u ON b.user_id = u.user_id
-       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-       WHERE b.vendor_id = $1 
-         AND b.booking_date = CURRENT_DATE
-         AND b.status = 'active'
-       ORDER BY b.booking_time ASC`,
-        [vendorId]
-    );
-
-    // Get pending bookings count
-    const pendingCount = await db.query(
-        `SELECT COUNT(*) as count
-       FROM bookings
-       WHERE vendor_id = $1 
-         AND booking_status = 'pending'
-         AND status = 'active'`,
-        [vendorId]
-    );
-
-    // Get this month's revenue
-    const monthlyRevenue = await db.query(
-        `SELECT COALESCE(SUM(total_amount), 0) as revenue
-       FROM bookings
-       WHERE vendor_id = $1
-         AND booking_status = 'completed'
-         AND EXTRACT(MONTH FROM booking_date) = EXTRACT(MONTH FROM CURRENT_DATE)
-         AND EXTRACT(YEAR FROM booking_date) = EXTRACT(YEAR FROM CURRENT_DATE)
-         AND status = 'active'`,
-        [vendorId]
-    );
-
-    // Get total services count
-    const servicesCount = await db.query(
-        `SELECT COUNT(*) as count
-       FROM vendor_services
-       WHERE vendor_id = $1 AND status = 'active'`,
-        [vendorId]
-    );
-
-    // Get upcoming bookings
-    const upcomingBookings = await db.query(
-        `SELECT 
-        b.booking_id,
-        b.booking_date,
-        b.booking_time,
-        b.total_amount,
-        b.booking_status,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone
-      FROM bookings b
-      LEFT JOIN users u ON b.user_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
-      WHERE b.vendor_id = $1
-        AND (
-          b.booking_date > CURRENT_DATE
-          OR (b.booking_date = CURRENT_DATE AND b.booking_time > CURRENT_TIME)
-        )
-        AND b.booking_status IN ('confirmed', 'pending')
-        AND b.status = 'active'
-      ORDER BY b.booking_date ASC, b.booking_time ASC
-      LIMIT 10`,
-        [vendorId]
-    );
-
-    const statsData = stats.rows[0] || {
-      total_bookings: 0,
-      completed_bookings: 0,
-      cancelled_bookings: 0,
-      average_rating: 0,
-      total_reviews: 0,
-      total_revenue: 0
-    };
+    const data = await getVendorDashboardStats(vendorId);
 
     res.json({
       success: true,
       message: 'Dashboard analytics loaded successfully.',
-      data: {
-        total_bookings: parseInt(statsData.total_bookings) || 0,
-        completed_bookings: parseInt(statsData.completed_bookings) || 0,
-        cancelled_bookings: parseInt(statsData.cancelled_bookings) || 0,
-        pending_bookings: parseInt(pendingCount.rows[0].count),
-        todays_bookings: todayBookings.rows,
-        todays_bookings_count: todayBookings.rows.length,
-        monthly_revenue: parseFloat(monthlyRevenue.rows[0].revenue),
-        average_rating: parseFloat(statsData.average_rating) || 0,
-        total_reviews: parseInt(statsData.total_reviews) || 0,
-        total_revenue: parseFloat(statsData.total_revenue) || 0,
-        total_services: parseInt(servicesCount.rows[0].count),
-        upcoming_bookings: upcomingBookings.rows
-      }
+      data
     });
 
   } catch (error) {
@@ -2215,11 +1660,12 @@ const uploadShopProfileImage = [
         });
       }
 
-      const imageUrl = await writePhoto(req.file, vendorId, pendingKeys);
       client = await db.pool.connect();
       await client.query('BEGIN');
-      if (usesSupabase()) {
-        await client.query('SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE', [vendorId]);
+      const shop = await client.query('SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE', [vendorId]);
+      if (!shop.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, message: 'Shop not found.' });
       }
 
       // Deactivate old profile image
@@ -2231,6 +1677,17 @@ const uploadShopProfileImage = [
            AND status = 'active'`,
           [vendorId]
       );
+
+      const photoCount = await client.query(
+        `SELECT COUNT(*) AS count FROM vendor_documents
+         WHERE vendor_id = $1 AND document_type IN ('shop_profile_image', 'shop_gallery_image') AND status = 'active'`,
+        [vendorId]
+      );
+      if (Number(photoCount.rows[0].count) >= MAX_SHOP_IMAGES) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Maximum ' + MAX_SHOP_IMAGES + ' shop images allowed.' });
+      }
+      const imageUrl = await writePhoto(req.file, vendorId, pendingKeys);
 
       // Insert new profile image — starts as 'pending' until admin approves
       const result = await client.query(
@@ -2269,7 +1726,7 @@ const uploadShopProfileImage = [
 
 // Upload shop gallery images
 const uploadShopGalleryImages = [
-  photoUpload(upload.array('images', 10), true),
+  photoUpload(upload.array('images', MAX_SHOP_IMAGES), true),
   async (req, res) => {
     let client;
     const pendingKeys = [];
@@ -2287,15 +1744,13 @@ const uploadShopGalleryImages = [
         });
       }
 
-      const imageUrls = [];
-      for (const file of req.files) {
-        imageUrls.push(await writePhoto(file, vendorId, pendingKeys));
-      }
 
       client = await db.pool.connect();
       await client.query('BEGIN');
-      if (usesSupabase()) {
-        await client.query('SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE', [vendorId]);
+      const shop = await client.query('SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 FOR UPDATE', [vendorId]);
+      if (!shop.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, message: 'Shop not found.' });
       }
 
       // Check current gallery images count
@@ -2303,19 +1758,24 @@ const uploadShopGalleryImages = [
           `SELECT COUNT(*) as count 
          FROM vendor_documents 
          WHERE vendor_id = $1 
-           AND document_type = 'shop_gallery_image' 
+           AND document_type IN ('shop_profile_image', 'shop_gallery_image')
            AND status = 'active'`,
           [vendorId]
       );
 
       const total = parseInt(currentCount.rows[0].count) + req.files.length;
 
-      if (total > 10) {
+      if (total > MAX_SHOP_IMAGES) {
         await client.query('ROLLBACK');
         return res.status(400).json({
           success: false,
-          message: `Maximum 10 gallery images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
+          message: `Maximum ${MAX_SHOP_IMAGES} shop images allowed. Current: ${currentCount.rows[0].count}, Trying to add: ${req.files.length}`
         });
+      }
+
+      const imageUrls = [];
+      for (const file of req.files) {
+        imageUrls.push(await writePhoto(file, vendorId, pendingKeys));
       }
 
       const uploadedImages = [];
@@ -2519,7 +1979,7 @@ const uploadVendorDocument = [
         });
       }
 
-      if (usesSupabase() && ['shop_profile_image', 'shop_gallery_image'].includes(document_type)) {
+      if (['shop_profile_image', 'shop_gallery_image'].includes(document_type)) {
         return res.status(400).json({ success: false, message: 'Use the shop image upload endpoint.' });
       }
       const documentUrl = await writeDocument(req.file, vendorId, pendingKeys);
@@ -2670,39 +2130,12 @@ const getNotifications = async (req, res) => {
   try {
     const userId = req.user.userId;
     const { page = 1, limit = 20 } = req.query;
-    const offset = (page - 1) * limit;
-
-    const result = await db.query(
-        `SELECT * FROM notifications 
-       WHERE user_id = $1 
-       ORDER BY created_at DESC 
-       LIMIT $2 OFFSET $3`,
-        [userId, limit, offset]
-    );
-
-    const total = await db.query(
-        'SELECT COUNT(*) FROM notifications WHERE user_id = $1',
-        [userId]
-    );
-
-    const unreadCount = await db.query(
-        'SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND is_read = false',
-        [userId]
-    );
+    const data = await loadNotifications(userId, page, limit);
 
     res.json({
       success: true,
       message: "Loaded",
-      data: {
-        notifications: result.rows,
-        unread_count: parseInt(unreadCount.rows[0].count),
-        pagination: {
-          total: parseInt(total.rows[0].count),
-          page: parseInt(page),
-          limit: parseInt(limit),
-          totalPages: Math.ceil(parseInt(total.rows[0].count) / limit)
-        }
-      }
+      data
     });
 
   } catch (error) {

@@ -10,7 +10,7 @@ const token = jwt.sign(
 );
 
 const authenticateRequest = () => {
-  db.query.mockResolvedValueOnce({ rows: [{ device_id: 'review-test-device' }] });
+  db.query.mockResolvedValueOnce({ rows: [{ device_id: 'review-test-device', status: 'active', user_type: 'ADMIN', session_version: 0 }] });
   return { Authorization: `Bearer ${token}` };
 };
 

@@ -37,7 +37,7 @@ const authHeader = (token) => ({ Authorization: `Bearer ${token}` });
  * Call this before every "real" DB mock to pre-fill that first slot.
  */
 const dc = (deviceId = 'dev-c') =>
-  db.query.mockResolvedValueOnce({ rows: [{ device_id: deviceId }] });
+  db.query.mockResolvedValueOnce({ rows: [{ device_id: deviceId, status: 'active', user_type: 'CUSTOMER', session_version: 0 }] });
 
 /** Returns a booking date ~6 months in the future */
 const futureDate = () => {
@@ -122,6 +122,44 @@ describe('GET /api/customer/dashboard/stats', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/customer/shops', () => {
+  test.each([{}, { city: 'Pune', search: 'Salon', category: 'Hair', sort_by: 'reviews' }])('returns all 30 fixture salons in three pages (%j)', async filters => {
+    const fixture = Array.from({ length: 30 }, (_, index) => ({ ...mockShop, shop_id: index + 1 }));
+    const ids = [];
+    for (let page = 1; page <= 3; page++) {
+      dc();
+      db.query.mockResolvedValueOnce({ rows: [{ count: '30' }] })
+        .mockImplementationOnce(async (sql, params) => {
+          expect(sql).toContain('vsd.shop_id ASC LIMIT');
+          const [limit, offset] = params.slice(-2).map(Number);
+          expect(limit).toBe(10);
+          expect(offset).toBe((page - 1) * 10);
+          if (filters.city) expect(params.slice(0, 3)).toEqual(['%Pune%', '%Salon%', 'Hair']);
+          return { rows: fixture.slice(offset, offset + limit) };
+        });
+      const res = await request(app).get('/api/customer/shops').query({ ...filters, page, limit: 10 }).set(authHeader(makeCustomerToken()));
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data.pagination).toEqual({ total: 30, page, limit: 10, totalPages: 3 });
+      ids.push(...res.body.data.shops.map(shop => shop.shop_id));
+    }
+    expect(ids).toEqual(fixture.map(shop => shop.shop_id));
+  });
+
+  test('preserves location, city, search, category, sort and pagination parameters', async () => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ count: '12' }] })
+      .mockResolvedValueOnce({ rows: [mockShop] });
+    const res = await request(app).get('/api/customer/shops')
+      .query({ latitude: '18.5', longitude: '73.8', city: 'Pune', search: 'salon', category: 'Hair', sort_by: 'distance', page: '2', limit: '5' })
+      .set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.pagination).toEqual({ total: 12, page: 2, limit: 5, totalPages: 3 });
+    expect(db.query).toHaveBeenCalledTimes(3);
+    const [sql, params] = db.query.mock.calls[2];
+    expect(sql).toContain('ORDER BY distance ASC NULLS LAST');
+    expect(sql).toContain('LIMIT $6 OFFSET $7');
+    expect(params).toEqual([18.5, 73.8, '%Pune%', '%salon%', 'Hair', '5', 5]);
+  });
+
   test('should return list of approved shops', async () => {
     // Arrange — controller: countQuery first, then shops list
     //   Response shape: { data: { shops: [...], pagination: {...} } }
@@ -179,11 +217,19 @@ describe('GET /api/customer/shops/:shopId', () => {
     //   4. recent reviews
     const token = makeCustomerToken();
     dc();
+    const image = { document_id: 2, document_url: 'cover.jpg', is_primary: true };
+    const service = { vendor_service_id: 1, service_name: 'Haircut', price: 250 };
+    const review = { review_id: 3, rating: 5 };
+    let resolveImages;
     db.query
       .mockResolvedValueOnce({ rows: [mockShop] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_name: 'Haircut', price: 250 }] })
-      .mockResolvedValueOnce({ rows: [] });
+      .mockImplementationOnce(() => new Promise(resolve => { resolveImages = resolve; }))
+      .mockResolvedValueOnce({ rows: [service] })
+      .mockImplementationOnce(async () => {
+        // Images cannot finish until the independent reviews query starts.
+        resolveImages({ rows: [image] });
+        return { rows: [review] };
+      });
 
     // Act
     const res = await request(app)
@@ -194,7 +240,8 @@ describe('GET /api/customer/shops/:shopId', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('shop_id');
-    expect(res.body.data).toHaveProperty('services');
+    expect(res.body.data).toEqual({ ...mockShop, images: [image], services: [service], reviews: [review] });
+    expect(db.query).toHaveBeenCalledTimes(5); // auth + four reads
   });
 
   test('should return 404 for a non-existent shop', async () => {
@@ -242,6 +289,17 @@ describe('GET /api/customer/shops/:shopId/available-slots', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('available_slots');
+    expect(db.query).toHaveBeenCalledTimes(5); // auth + four slot reads
+  });
+
+  test('returns 404 without querying shop details twice', async () => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [] });
+    const res = await request(app)
+      .get('/api/customer/shops/9999/available-slots?date=2026-12-25')
+      .set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(404);
+    expect(db.query).toHaveBeenCalledTimes(2); // auth + shop lookup
   });
 
   test('should return 401 without token', async () => {
@@ -571,6 +629,21 @@ describe('GET /api/customer/categories/:category/services', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/customer/notifications', () => {
+  test('preserves user-scoped notification counts and pagination', async () => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ count: '12' }] })
+      .mockResolvedValueOnce({ rows: [{ count: '3' }] });
+    const res = await request(app).get('/api/customer/notifications?page=3&limit=5')
+      .set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data).toEqual({ notifications: [], unread_count: 3, pagination: { total: 12, page: 3, limit: 5, totalPages: 3 } });
+    expect(db.query).toHaveBeenCalledTimes(4);
+    expect(db.query.mock.calls[1][1]).toEqual([10, '5', 10]);
+    expect(db.query.mock.calls[2][1]).toEqual([10]);
+    expect(db.query.mock.calls[3][1]).toEqual([10]);
+  });
+
   test('should return notifications for the customer', async () => {
     // Arrange — controller makes 3 db.query calls:
     //   1. SELECT notifications (paginated list)

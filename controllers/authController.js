@@ -13,9 +13,9 @@ const JWT_EXPIRE = process.env.JWT_EXPIRE || '70d';
 // middleware can compare it against the stored value on
 // every request — mismatch = 401 SESSION_EXPIRED.
 // ============================================
-const generateToken = (userId, userType, deviceId) => {
+const generateToken = (userId, userType, deviceId, sessionVersion = 0) => {
   return jwt.sign(
-      { userId, userType, deviceId: deviceId || null },
+      { userId, userType, deviceId: deviceId || null, sessionVersion },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRE }
   );
@@ -162,7 +162,7 @@ const verifyOTP = async (req, res) => {
     await client.query('BEGIN');
 
     const existingUser = await client.query(
-        `SELECT u.user_id, u.user_type, u.status, u.phone_verified,
+        `SELECT u.user_id, u.user_type, u.status, u.session_version, u.phone_verified,
               up.name, up.city, up.state, up.gender, up.profile_picture,
               up.fcm_token, up.device_id as stored_device_id
        FROM users u
@@ -282,7 +282,7 @@ const verifyOTP = async (req, res) => {
       await client.query('COMMIT');
 
       // B15: embed device_id in JWT
-      token = generateToken(userId, finalUserType, device_id);
+      token = generateToken(userId, finalUserType, device_id, user.session_version);
 
       const userData = completedUser.rows[0];
       responseData = {
@@ -599,7 +599,7 @@ const login = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Phone number and password are required.' });
     }
     const result = await db.query(
-        'SELECT user_id, password_hash, user_type, status FROM users WHERE phone_number = ANY($1)',
+        'SELECT user_id, password_hash, user_type, status, session_version FROM users WHERE phone_number = ANY($1)',
         [phoneLookupValues(canonicalPhone)]
     );
     if (result.rows.length > 1) {
@@ -620,7 +620,7 @@ const login = async (req, res) => {
         'UPDATE user_profiles SET last_login_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND is_current = true',
         [user.user_id]
     );
-    const token = generateToken(user.user_id, user.user_type, null);
+    const token = generateToken(user.user_id, user.user_type, null, user.session_version);
     const profileResult = await db.query(
         'SELECT name, city, state, profile_picture FROM user_profiles WHERE user_id = $1 AND is_current = true',
         [user.user_id]

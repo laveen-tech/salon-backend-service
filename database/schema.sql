@@ -33,7 +33,9 @@ CREATE TABLE IF NOT EXISTS public.users
     -- Options: CUSTOMER, VENDOR, ADMIN, SUPERADMIN
     phone_verified boolean DEFAULT false,
     status character varying(20) COLLATE pg_catalog."default" DEFAULT 'active'::character varying,
+    session_version integer NOT NULL DEFAULT 0,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp without time zone,
     created_by integer, -- For admin/superadmin tracking (who created this user)
     CONSTRAINT users_pkey PRIMARY KEY (user_id),
     CONSTRAINT users_phone_number_key UNIQUE (phone_number),

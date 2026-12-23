@@ -19,6 +19,7 @@ module.exports = {
     'middleware/**/*.js',
     'routes/**/*.js',
     'services/**/*.js',
+    'repositories/**/*.js',
     // Exclude legacy / unmounted files (not wired into server.js)
     '!controllers/serviceController.js',
     '!controllers/shopController.js',

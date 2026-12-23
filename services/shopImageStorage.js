@@ -1,13 +1,14 @@
 const { randomUUID } = require('node:crypto');
 const multer = require('multer');
 
+const MAX_SHOP_IMAGES = 5;
 const bucket = 'salon-images';
 const documentBucket = 'salon-documents';
 const privatePrefix = 'supabase-private:';
 const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 const memory = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024, files: 10, fields: 10, parts: 20 }
+  limits: { fileSize: 5 * 1024 * 1024, files: MAX_SHOP_IMAGES, fields: 10, parts: MAX_SHOP_IMAGES + 10 }
 });
 
 function usesSupabase() {
@@ -30,20 +31,23 @@ function matchesSignature({ buffer, mimetype }) {
 }
 
 function photoUpload(disk, multiple = false) {
-  const memoryUpload = multiple ? memory.array('images', 10) : memory.single('image');
+  const memoryUpload = multiple ? memory.array('images', MAX_SHOP_IMAGES) : memory.single('image');
   return (req, res, next) => {
-    if (!usesSupabase()) return disk(req, res, next);
-    memoryUpload(req, res, error => {
+    const parse = usesSupabase() ? memoryUpload : disk;
+    parse(req, res, error => {
       if (error) {
         const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+        const tooMany = multiple && (error.code === 'LIMIT_FILE_COUNT' ||
+          (error.code === 'LIMIT_UNEXPECTED_FILE' && error.field === 'images'));
         console.warn('[media] image upload rejected', { reason: tooLarge ? 'size_limit' : 'invalid_multipart' });
         return res.status(tooLarge ? 413 : 400).json({
           success: false,
-          message: tooLarge ? 'Each image must be 5 MB or smaller.' : 'Invalid image upload.'
+          message: tooLarge ? 'Each image must be 5 MB or smaller.'
+            : tooMany ? 'Maximum ' + MAX_SHOP_IMAGES + ' shop images allowed.' : 'Invalid image upload.'
         });
       }
       const files = multiple ? req.files || [] : [req.file].filter(Boolean);
-      if (files.some(file => !matchesSignature(file))) {
+      if (usesSupabase() && files.some(file => !matchesSignature(file))) {
         console.warn('[media] image upload rejected', { reason: 'invalid_file_type' });
         return res.status(400).json({
           success: false,
@@ -192,6 +196,6 @@ function discardDocuments(keys) {
 }
 
 module.exports = {
-  usesSupabase, photoUpload, writePhoto, discardPhotos,
+  MAX_SHOP_IMAGES, usesSupabase, photoUpload, writePhoto, discardPhotos,
   documentUpload, writeDocument, readableDocument, discardDocuments
 };

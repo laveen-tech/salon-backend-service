@@ -41,21 +41,29 @@ const verifyToken = async (req, res, next) => {
       });
     }
 
-    // B15: device_id check — skip if token pre-dates this feature
-    if (decoded.deviceId) {
-      const profileResult = await db.query(
-          'SELECT device_id FROM user_profiles WHERE user_id = $1 AND is_current = true',
-          [decoded.userId]
-      );
-      const storedDeviceId = profileResult.rows[0]?.device_id;
-      if (storedDeviceId && storedDeviceId !== decoded.deviceId) {
-        console.log(`🔒 B15: Device mismatch for user ${decoded.userId}`);
-        return res.status(401).json({
-          success: false,
-          code: 'SESSION_EXPIRED',
-          message: 'Your account has been signed in on another device. Please log in again.',
-        });
-      }
+    // Check the current account on every authenticated request, including legacy tokens.
+    if (!decoded.userId || !decoded.userType) {
+      return res.status(401).json({ success: false, code: 'INVALID_TOKEN', message: 'Invalid token.' });
+    }
+    const result = await db.query(
+      `SELECT u.status, u.user_type, u.session_version, p.device_id
+       FROM users u
+       LEFT JOIN user_profiles p ON p.user_id = u.user_id AND p.is_current = true
+       WHERE u.user_id = $1 LIMIT 1`,
+      [decoded.userId]
+    );
+    const account = result.rows[0];
+    if (!account || account.status !== 'active') {
+      return res.status(401).json({ success: false, code: 'ACCOUNT_INACTIVE', message: 'Account is inactive. Please contact support.' });
+    }
+    if (account.user_type !== decoded.userType || account.session_version !== (decoded.sessionVersion ?? 0)) {
+      return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: 'Session expired. Please log in again.' });
+    }
+    if (decoded.deviceId && account.device_id && account.device_id !== decoded.deviceId) {
+      return res.status(401).json({
+        success: false, code: 'SESSION_EXPIRED',
+        message: 'Your account has been signed in on another device. Please log in again.',
+      });
     }
 
     req.user = {

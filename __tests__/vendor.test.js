@@ -18,7 +18,7 @@ const makeVendorToken = (userId = 20) =>
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 
 /** Pre-fill the single device_id check done by verifyToken middleware */
-const dc = () => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-v' }] });
+const dc = () => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-v', status: 'active', user_type: 'VENDOR', session_version: 0 }] });
 
 /** A date that is always "today + 2 days" (within the allowed 0-7 day window for block-time) */
 const futureDate = () => {
@@ -79,7 +79,7 @@ describe('GET /api/vendor/profile', () => {
 
   test('should return 403 for non-vendor (customer) token', async () => {
     const customerToken = jwt.sign({ userId: 1, userType: 'CUSTOMER', deviceId: 'dev-v' }, JWT_SECRET, { expiresIn: '1d' });
-    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-v', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] });
     const res = await request(app).get('/api/vendor/profile').set(auth(customerToken));
     expect(res.statusCode).toBe(403);
   });
@@ -245,10 +245,11 @@ describe('POST /api/vendor/block-time', () => {
     db.pool.connect.mockResolvedValue(mockClient);
   });
 
-  test('should block a full day successfully', async () => {
+  test.each(['approved', 'partially_approved'])('should block a full day for %s shops', async (status) => {
     // Arrange — date must be within next 7 days
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: status }] });
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })                                   // BEGIN
       .mockResolvedValueOnce({ rows: [] }) // day lock
@@ -270,6 +271,7 @@ describe('POST /api/vendor/block-time', () => {
   test('should return 400 when date is missing', async () => {
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] });
 
     const res = await request(app)
       .post('/api/vendor/block-time')
@@ -283,6 +285,7 @@ describe('POST /api/vendor/block-time', () => {
   test('should return 400 for date outside 7-day window', async () => {
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] });
     // 30 days in future — outside the allowed 7-day window
     const farFuture = new Date();
     farFuture.setDate(farFuture.getDate() + 30);
@@ -322,9 +325,10 @@ describe('GET /api/vendor/block-time', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('DELETE /api/vendor/block-time/:blockId', () => {
-  test('should delete a holiday block', async () => {
+  test.each(['approved', 'partially_approved'])('should delete a holiday block for %s shops', async (status) => {
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: status }] });
     // rowCount signals how many rows were updated
     db.query.mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
@@ -339,6 +343,7 @@ describe('DELETE /api/vendor/block-time/:blockId', () => {
   test('should delete a closure block', async () => {
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] });
     db.query.mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
     const res = await request(app)
@@ -352,6 +357,7 @@ describe('DELETE /api/vendor/block-time/:blockId', () => {
   test('should return 400 for invalid type param', async () => {
     const token = makeVendorToken();
     dc();
+    db.query.mockResolvedValueOnce({ rows: [{ verification_status: 'approved' }] });
 
     const res = await request(app)
       .delete('/api/vendor/block-time/5?type=invalid')
@@ -360,6 +366,23 @@ describe('DELETE /api/vendor/block-time/:blockId', () => {
     expect(res.statusCode).toBe(400);
   });
 });
+describe('block-time approval restrictions', () => {
+  test.each(['pending', 'rejected', null])('blocks POST and DELETE for %s shops', async (status) => {
+    const token = makeVendorToken();
+    for (const method of ['post', 'delete']) {
+      dc();
+      db.query.mockResolvedValueOnce({ rows: status ? [{ verification_status: status }] : [] });
+      const req = request(app)[method](method === 'post'
+        ? '/api/vendor/block-time'
+        : '/api/vendor/block-time/5?type=closure').set(auth(token));
+      const response = await (method === 'post' ? req.send({ date: futureDate(), block_full_day: true }) : req);
+      expect(response.statusCode).toBe(403);
+      expect(response.body.message).toMatch(/approved/i);
+    }
+    expect(db.pool.connect).not.toHaveBeenCalled();
+  });
+});
+
 
 // ──────────────────────────────────────────────────────────────────────────────
 // GET /api/vendor/shop/images
@@ -452,13 +475,7 @@ describe('GET /api/vendor/documents', () => {
 
 // ──────────────────────────────────────────────────────────────────────────────
 // GET /api/vendor/dashboard/stats
-// Controller makes 5 sequential db.query calls:
-//   1. stats aggregate (total_bookings, revenue, rating…)
-//   2. todayBookings
-//   3. pendingCount
-//   4. monthlyRevenue
-//   5. servicesCount
-//   6. upcomingBookings
+// Controller makes four read queries plus a background metrics update.
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/vendor/dashboard/stats', () => {
@@ -466,19 +483,27 @@ describe('GET /api/vendor/dashboard/stats', () => {
     const token = makeVendorToken(20);
     dc();
     db.query
-      .mockResolvedValueOnce({ rows: [{ total_bookings: '30', completed_bookings: '25', cancelled_bookings: '2', total_revenue: '15000', average_rating: '4.5', total_reviews: '12' }] }) // 1. stats aggregate
+      .mockResolvedValueOnce({ rows: [{ total_bookings: '30', completed_bookings: '25', cancelled_bookings: '2', total_revenue: '15000', average_rating: '4.5', total_reviews: '12', pending_bookings: '3', monthly_revenue: '5000' }] }) // 1. stats aggregate
       .mockResolvedValueOnce({ rows: [] })                                   // 2. vendor_metrics INSERT sync (fire-and-forget — still consumes a mock slot)
       .mockResolvedValueOnce({ rows: [] })                                   // 3. todayBookings
-      .mockResolvedValueOnce({ rows: [{ count: '3' }] })                    // 4. pendingCount
-      .mockResolvedValueOnce({ rows: [{ revenue: '5000' }] })               // 5. monthlyRevenue
-      .mockResolvedValueOnce({ rows: [{ count: '8' }] })                    // 6. servicesCount
-      .mockResolvedValueOnce({ rows: [] });                                   // 7. upcomingBookings
+      .mockResolvedValueOnce({ rows: [{ count: '8' }] })                    // 4. servicesCount
+      .mockResolvedValueOnce({ rows: [] });                                   // 5. upcomingBookings
 
     const res = await request(app).get('/api/vendor/dashboard/stats').set(auth(token));
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data).toBeDefined();
+    expect(res.body.data).toEqual({
+      total_bookings: 30, completed_bookings: 25, cancelled_bookings: 2,
+      pending_bookings: 3, todays_bookings: [], todays_bookings_count: 0,
+      monthly_revenue: 5000, average_rating: 4.5, total_reviews: 12,
+      total_revenue: 15000, total_services: 8, upcoming_bookings: []
+    });
+    expect(db.query).toHaveBeenCalledTimes(6); // auth + four reads + metrics update
+    const aggregate = db.query.mock.calls[1][0];
+    expect(aggregate).toContain("COUNT(*) FILTER (WHERE b.booking_status = 'pending')");
+    expect(aggregate).toContain("b.booking_date >= date_trunc('month', CURRENT_DATE)::date");
+    expect(aggregate).toContain("b.booking_date < (date_trunc('month', CURRENT_DATE) + INTERVAL '1 month')::date");
   });
 });
 
@@ -720,6 +745,24 @@ describe('DELETE /api/vendor/services/:service_id', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/vendor/bookings', () => {
+  test.each([
+    [{ booking_date: '2026-12-25', date_from: '2026-12-01' }, 'b.booking_date = $3', ['2026-12-25']],
+    [{ date_from: '2026-12-01', date_to: '2026-12-31' }, 'b.booking_date <= $4', ['2026-12-01', '2026-12-31']]
+  ])('preserves booking date filter precedence and pagination (%j)', async (dates, condition, dateParams) => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ count: '12' }] })
+      .mockResolvedValueOnce({ rows: [mockBooking] });
+    const res = await request(app).get('/api/vendor/bookings')
+      .query({ ...dates, status: 'confirmed', page: '2', limit: '5' })
+      .set(auth(makeVendorToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.pagination).toEqual({ total: 12, page: 2, limit: 5, totalPages: 3 });
+    expect(db.query).toHaveBeenCalledTimes(3);
+    const [sql, params] = db.query.mock.calls[2];
+    expect(sql).toContain(condition);
+    expect(params).toEqual([20, 'confirmed', ...dateParams, '5', 5]);
+  });
+
   test('should return paginated vendor bookings', async () => {
     const token = makeVendorToken(20);
     dc();

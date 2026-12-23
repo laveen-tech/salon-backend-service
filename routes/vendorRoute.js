@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const vendorController = require('../controllers/vendorController');
+const db = require('../config/database');
 const { verifyToken, isVendor } = require('../middleware/auth');
 
 // All vendor routes require authentication and vendor role
@@ -39,9 +40,30 @@ router.put('/shop/capacity', vendorController.updateShopCapacity);
 //   GET    /vendor/block-time        → getBlockedTimes  (?date=YYYY-MM-DD optional)
 //   DELETE /vendor/block-time/:id    → deleteBlockedTime (?type=closure|holiday)
 // ============================================
-router.post  ('/block-time',          vendorController.blockTime);
+// Shop approval is required for schedule changes. Viewing remains available.
+const requireLiveShop = async (req, res, next) => {
+  try {
+    const result = await db.query(
+      "SELECT verification_status FROM vendor_shop_details WHERE user_id = $1 AND status = 'active'",
+      [req.user.userId]
+    );
+    const status = result.rows[0]?.verification_status;
+    if (!['approved', 'partially_approved'].includes(status)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your shop must be approved before you can block or unblock timings.',
+      });
+    }
+    next();
+  } catch (error) {
+    console.error('Error checking shop approval:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not verify shop approval. Please try again.' });
+  }
+};
+
+router.post  ('/block-time',          requireLiveShop, vendorController.blockTime);
 router.get   ('/block-time',          vendorController.getBlockedTimes);
-router.delete('/block-time/:blockId', vendorController.deleteBlockedTime);
+router.delete('/block-time/:blockId', requireLiveShop, vendorController.deleteBlockedTime);
 
 // ============================================
 // IMAGE MANAGEMENT

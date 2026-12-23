@@ -400,7 +400,7 @@ describe('GET /api/auth/profile', () => {
     // Arrange
     const token = makeToken(1, 'CUSTOMER');
     db.query
-      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] }) // device check
+      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] }) // device check
       .mockResolvedValueOnce({ rows: [mockProfileRows[0]] });          // profile query
 
     // Act
@@ -421,7 +421,7 @@ describe('GET /api/auth/profile', () => {
     expect(res.body.code).toBe('NO_TOKEN');
   });
 
-  test('should return 404 when user is not found in DB', async () => {
+  test('should reject a session for a missing user', async () => {
     const token = makeToken(999, 'CUSTOMER');
     db.query
       .mockResolvedValueOnce({ rows: [] })  // device check (no stored device)
@@ -431,7 +431,7 @@ describe('GET /api/auth/profile', () => {
       .get('/api/auth/profile')
       .set(bearer(token));
 
-    expect(res.statusCode).toBe(404);
+    expect(res.statusCode).toBe(401);
   });
 });
 
@@ -453,7 +453,7 @@ describe('PUT /api/auth/profile', () => {
     const updatedProfile = { ...mockUserRow, name: 'Updated Name', city: 'Delhi' };
 
     // device check in middleware
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] });
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] });
 
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })           // BEGIN
@@ -493,7 +493,7 @@ describe('POST /api/auth/logout', () => {
     // Arrange
     const token = makeToken(1, 'CUSTOMER');
     db.query
-      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] }) // device check
+      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] }) // device check
       .mockResolvedValueOnce({ rows: [] });                            // UPDATE clear device_id
 
     // Act
@@ -524,7 +524,7 @@ describe('POST /api/auth/logout', () => {
 describe('DELETE /api/auth/account', () => {
   test('should reject deletion when confirm flag is missing', async () => {
     const token = makeToken(1, 'CUSTOMER');
-    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] }); // device check
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] }); // device check
 
     const res = await request(app)
       .delete('/api/auth/account')
@@ -539,7 +539,7 @@ describe('DELETE /api/auth/account', () => {
   test('should permanently delete the account and all its data when confirmed', async () => {
     const token = makeToken(1, 'CUSTOMER');
     db.query
-      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] })   // device check
+      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] })   // device check
       .mockResolvedValueOnce({ rows: [{ user_type: 'CUSTOMER' }] })     // userCheck
       .mockResolvedValueOnce({ rows: [] });                             // DELETE FROM users
 
@@ -560,7 +560,7 @@ describe('DELETE /api/auth/account', () => {
   test('should return 404 when the account no longer exists', async () => {
     const token = makeToken(1, 'CUSTOMER');
     db.query
-      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] }) // device check
+      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] }) // device check
       .mockResolvedValueOnce({ rows: [] });                            // userCheck: not found
 
     const res = await request(app)
@@ -575,7 +575,7 @@ describe('DELETE /api/auth/account', () => {
   test('should refuse to delete a SUPERADMIN account', async () => {
     const token = makeToken(1, 'SUPERADMIN');
     db.query
-      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001' }] })     // device check
+      .mockResolvedValueOnce({ rows: [{ device_id: 'device-001', status: 'active', user_type: 'SUPERADMIN', session_version: 0 }] })     // device check
       .mockResolvedValueOnce({ rows: [{ user_type: 'SUPERADMIN' }] });    // userCheck
 
     const res = await request(app)

@@ -51,8 +51,8 @@ const makeSuperAdminToken = (userId = 100) =>
 
 const auth  = (token) => ({ Authorization: `Bearer ${token}` });
 // device_id checks match the token's deviceId field
-const dc    = ()      => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-a' }] });
-const dcSA  = ()      => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-sa' }] });
+const dc    = ()      => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-a', status: 'active', user_type: 'ADMIN', session_version: 0 }] });
+const dcSA  = ()      => db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-sa', status: 'active', user_type: 'SUPERADMIN', session_version: 0 }] });
 
 /** Returns a booking date ~6 months in the future */
 const futureDate = () => {
@@ -97,7 +97,7 @@ const mockBooking = {
 
 describe('GET /api/admin/dashboard/stats', () => {
   test('should return platform-level dashboard statistics', async () => {
-    // Arrange — controller makes 10 db.query calls:
+    // Arrange — dashboard makes 10 db.query calls:
     //   userStats, bookingStats, todayBookingStats, todayUserStats,
     //   pendingVendors, recentUsers, recentBookings, monthlyRevenue,
     //   categoriesCount, servicesCount
@@ -121,7 +121,20 @@ describe('GET /api/admin/dashboard/stats', () => {
     // Assert
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data).toBeDefined();
+    expect(res.body.data).toEqual({
+      userStats: [{ user_type: 'CUSTOMER', count: '80' }, { user_type: 'VENDOR', count: '20' }],
+      bookingStats: { total_bookings: '500', completed_bookings: '300', cancelled_bookings: '50', pending_bookings: '150', total_revenue: '250000' },
+      todayStats: { bookings: '10', revenue: '5000', completed: '7', cancelled: '1', new_customers: '3', new_vendors: '1' },
+      pendingVendors: 5,
+      recentUsers: [],
+      recentBookings: [mockBooking],
+      monthlyRevenue: [],
+      categoriesCount: 8,
+      servicesCount: 40
+    });
+    expect(db.query.mock.calls[2][0]).toContain("booking_status = 'pending'");
+    expect(db.query).toHaveBeenCalledTimes(11); // auth + ten dashboard queries
+    expect(db.query.mock.calls[3][1]).toEqual(db.query.mock.calls[4][1]); // same IST date
   });
 
   test('should return 401 without token', async () => {
@@ -131,7 +144,7 @@ describe('GET /api/admin/dashboard/stats', () => {
 
   test('should return 403 for non-admin user', async () => {
     const customerToken = jwt.sign({ userId: 1, userType: 'CUSTOMER', deviceId: 'dev-a' }, JWT_SECRET, { expiresIn: '1d' });
-    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ device_id: 'dev-a', status: 'active', user_type: 'CUSTOMER', session_version: 0 }] });
 
     const res = await request(app).get('/api/admin/dashboard/stats').set(auth(customerToken));
     expect(res.statusCode).toBe(403);
@@ -213,7 +226,7 @@ describe('PUT /api/admin/users/:id/status', () => {
     const token = makeAdminToken();
     dc();
     db.query
-      .mockResolvedValueOnce({ rows: [] })   // UPDATE status
+      .mockResolvedValueOnce({ rows: [{ user_id: 5 }] })   // UPDATE status
       .mockResolvedValueOnce({ rows: [] });  // SELECT fcm_token (no token → skip push)
 
     // Act
@@ -225,6 +238,7 @@ describe('PUT /api/admin/users/:id/status', () => {
     // Assert
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
+    expect(db.query.mock.calls[1][1]).toEqual(['inactive', '5']);
   });
 
   test('should return 400 for invalid status value', async () => {
@@ -847,7 +861,7 @@ describe('GET /api/admin/bookings', () => {
     const token = makeAdminToken();
     dc();
     db.query
-      .mockResolvedValueOnce({ rows: [{ count: '50' }] })
+      .mockResolvedValueOnce({ rows: [{ count: '50', confirmed_count: '21', completed_count: '20', cancelled_count: '9' }] })
       .mockResolvedValueOnce({ rows: [mockBooking] });
 
     // Act
@@ -858,6 +872,8 @@ describe('GET /api/admin/bookings', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('bookings');
     expect(Array.isArray(res.body.data.bookings)).toBe(true);
+    expect(res.body.data.summary).toEqual({ confirmed: 21, completed: 20, cancelled: 9 });
+    expect(res.body.data.pagination.total).toBe(50);
   });
 
   test('should filter bookings by status', async () => {
@@ -918,7 +934,7 @@ describe('POST /api/admin/bookings', () => {
     db.pool.connect.mockResolvedValue(mockClient);
   });
 
-  test('should create a booking on behalf of a customer', async () => {
+  test.each(['approved', 'partially_approved'])('creates a booking for a %s vendor', async (verificationStatus) => {
     // Arrange — admin createBooking uses client.query (transaction). Sequence:
     //   BEGIN → userCheck (must be CUSTOMER) → vendorCheck (must be approved) →
     //   INSERT booking → INSERT booking_services (per service) → COMMIT
@@ -932,7 +948,7 @@ describe('POST /api/admin/bookings', () => {
     mockClient.query
       .mockResolvedValueOnce({ rows: [] })                                              // BEGIN
       .mockResolvedValueOnce({ rows: [{ user_id: 5, user_type: 'CUSTOMER' }] })        // userCheck
-      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] }) // vendorCheck
+      .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: verificationStatus }] }) // vendorCheck
       .mockResolvedValueOnce({ rows: [] }) // day lock
       .mockResolvedValueOnce({ rows: [{ open_time: '09:00', close_time: '21:00' }] })
       .mockResolvedValueOnce({ rows: [{ booking_id: 500, vendor_id: 20, user_id: 5, booking_date: bDate, booking_status: 'confirmed', total_amount: 300 }] }) // INSERT booking
