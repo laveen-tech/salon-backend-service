@@ -22,4 +22,13 @@ const getISTDateParts = (dateString) => {
   return { year: date.getUTCFullYear(), month: date.getUTCMonth(), day: date.getUTCDate() };
 };
 
-module.exports = { IST_TIME_ZONE, getISTDateString, addDaysToDateString, getISTDateParts };
+// Booking dates and times are IST wall-clock values, independent of server timezone.
+const getISTBookingStart = (date, time) => {
+  if (typeof date !== 'string' || !getISTDateParts(date) || typeof time !== 'string') return null;
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)(?::00)?$/.exec(time);
+  if (!match) return null;
+  const timestamp = Date.parse(`${date}T${match[1].padStart(2, '0')}:${match[2]}:00+05:30`);
+  return Number.isFinite(timestamp) ? timestamp : null;
+};
+
+module.exports = { IST_TIME_ZONE, getISTDateString, addDaysToDateString, getISTDateParts, getISTBookingStart };

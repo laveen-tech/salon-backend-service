@@ -35,7 +35,7 @@ test('customer POST rejects duration overlapping break before insert', async () 
     return {rows:[]};
   });
   const reply = res();
-  await createBooking({user:{userId:7}, body:{vendor_id:20, booking_date:'2026-12-20', booking_time:'12:30', service_ids:[1]}}, reply);
+  await createBooking({user:{userId:7}, body:{vendor_id:20, booking_date:new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10), booking_time:'12:30', service_ids:[1]}}, reply);
   expect(reply.status).toHaveBeenCalledWith(400);
   expect(reply.json).toHaveBeenCalledWith(expect.objectContaining({message:expect.stringContaining('break time')}));
   expect(client.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO bookings'))).toBe(false);

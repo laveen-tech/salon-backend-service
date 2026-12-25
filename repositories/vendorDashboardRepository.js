@@ -1,3 +1,4 @@
+const { vendorCustomerFields } = require('./bookingHistoryRepository');
 const db = require('../config/database');
 
 async function getVendorDashboardRows(vendorId) {
@@ -9,8 +10,8 @@ async function getVendorDashboardRows(vendorId) {
         COUNT(*) FILTER (WHERE b.booking_status = 'pending') AS pending_bookings,
         COALESCE(SUM(b.total_amount) FILTER (
           WHERE b.booking_status = 'completed'
-            AND b.booking_date >= date_trunc('month', CURRENT_DATE)::date
-            AND b.booking_date < (date_trunc('month', CURRENT_DATE) + INTERVAL '1 month')::date
+            AND b.booking_date >= date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata')::date)::date
+            AND b.booking_date < (date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata')::date) + INTERVAL '1 month')::date
         ), 0) AS monthly_revenue,
         COUNT(b.booking_id) FILTER (WHERE b.booking_status IN ('rejected','cancelled')) AS cancelled_bookings,
         COALESCE(SUM(b.total_amount) FILTER (WHERE b.booking_status = 'completed'), 0) AS total_revenue,
@@ -47,13 +48,12 @@ async function getVendorDashboardRows(vendorId) {
         b.booking_time,
         b.total_amount,
         b.booking_status,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone
+        ${vendorCustomerFields}
        FROM bookings b
        LEFT JOIN users u ON b.user_id = u.user_id
        LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
        WHERE b.vendor_id = $1 
-         AND b.booking_date = CURRENT_DATE
+         AND b.booking_date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
          AND b.status = 'active'
        ORDER BY b.booking_time ASC`,
         [vendorId]
@@ -75,15 +75,14 @@ async function getVendorDashboardRows(vendorId) {
         b.booking_time,
         b.total_amount,
         b.booking_status,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone
+        ${vendorCustomerFields}
       FROM bookings b
       LEFT JOIN users u ON b.user_id = u.user_id
       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
       WHERE b.vendor_id = $1
         AND (
-          b.booking_date > CURRENT_DATE
-          OR (b.booking_date = CURRENT_DATE AND b.booking_time > CURRENT_TIME)
+          b.booking_date > (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          OR (b.booking_date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date AND b.booking_time > (NOW() AT TIME ZONE 'Asia/Kolkata')::time)
         )
         AND b.booking_status IN ('confirmed', 'pending')
         AND b.status = 'active'

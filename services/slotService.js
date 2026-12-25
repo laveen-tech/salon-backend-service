@@ -109,7 +109,8 @@ async function getAvailableSlots(shopId, date) {
      FROM vendor_shop_details vsd
      JOIN users u ON u.user_id = vsd.user_id AND u.status = 'active' AND u.user_type = 'VENDOR'
      WHERE vsd.shop_id = $1
-       AND vsd.status  = 'active'`,
+       AND vsd.status  = 'active'
+       AND vsd.verification_status IN ('approved', 'partially_approved')`,
         [shopId]
     );
 

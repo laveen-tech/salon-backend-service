@@ -138,6 +138,7 @@ router.delete('/services/:service_id', vendorController.deleteVendorService);
 
 // Get all bookings (with filters)
 router.post('/bookings/offline', vendorController.createOfflineBooking);
+router.put('/bookings/:bookingId/offline-cancel', vendorController.cancelOfflineBooking);
 
 router.get('/bookings', vendorController.getVendorBookings);
 

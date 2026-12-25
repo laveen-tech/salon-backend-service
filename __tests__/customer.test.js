@@ -493,7 +493,7 @@ describe('PUT /api/customer/bookings/:bookingId/cancel', () => {
     dc();
     db.query
       .mockResolvedValueOnce({ rows: [{ booking_id: 100, vendor_id: 5, booking_status: 'confirmed', booking_date: '2026-12-25' }] })
-      .mockResolvedValueOnce({ rows: [] })   // UPDATE booking
+      .mockResolvedValueOnce({ rows: [{ booking_id: 100 }] })   // UPDATE booking
       .mockResolvedValueOnce({ rows: [] })   // UPDATE vendor_metrics
       .mockResolvedValueOnce({ rows: [] });  // SELECT vendor FCM (empty → skip firebase)
 

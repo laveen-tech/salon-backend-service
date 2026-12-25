@@ -5,6 +5,8 @@ const { verifyToken, isCustomer } = require('../middleware/auth');
 
 // All customer routes require authentication
 router.use(verifyToken);
+// Catalogue endpoints are shared with vendor onboarding. Personal operations are customer-only.
+router.use(['/dashboard', '/bookings', '/reviews', '/notifications', '/fcm-token'], isCustomer);
 
 // ============================================
 // DASHBOARD

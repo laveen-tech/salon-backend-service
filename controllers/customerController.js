@@ -1,4 +1,5 @@
 const db = require('../config/database');
+const { getISTBookingStart } = require('../config/istDateTime');
 const { listCustomerCategories, listServicesByCategory } = require('../repositories/serviceCatalogueRepository');
 const { loadNotifications } = require('../services/notificationQueryService');
 const { loadCustomerBookings } = require('../services/bookingHistoryService');
@@ -269,7 +270,8 @@ const createBooking = async (req, res) => {
       });
     }
 
-    const timeSlot = normalizeTime(time_slot || booking_time);
+    const submittedTime = time_slot || booking_time;
+    const timeSlot = typeof submittedTime === 'string' ? normalizeTime(submittedTime) : null;
 
     // ── FIX 2: Flexible service_id extraction ─────────────────────────────
     // Flutter may send:
@@ -303,6 +305,10 @@ const createBooking = async (req, res) => {
     }
 
     // ── Rest of the existing createBooking logic continues unchanged ───────
+    const bookingStart = getISTBookingStart(booking_date, timeSlot);
+    if (bookingStart === null || bookingStart <= Date.now()) {
+      return res.status(400).json({ success: false, message: 'Choose a valid future appointment time (IST).' });
+    }
     await client.query('BEGIN');
 
     const vendorCheck = await client.query(
@@ -315,7 +321,7 @@ const createBooking = async (req, res) => {
     }
 
     const shopDetails = await client.query(
-        `SELECT no_of_seats, shop_id FROM vendor_shop_details WHERE user_id = $1`,
+        `SELECT no_of_seats, shop_id FROM vendor_shop_details WHERE user_id = $1 AND status = 'active' AND verification_status IN ('approved', 'partially_approved')`,
         [vendorIdInt]
     );
     if (!shopDetails.rows.length) {
@@ -335,7 +341,8 @@ const createBooking = async (req, res) => {
          JOIN services_master sm ON sm.service_id = vs.service_id
          WHERE (vs.vendor_service_id = $1 OR vs.service_id = $1)
            AND vs.vendor_id = $2
-           AND vs.status = 'active'
+           AND vs.status = 'active' AND vs.is_available = true
+           AND sm.status = 'active' AND sm.is_available = true
          LIMIT 1`,
           [serviceId, vendorIdInt]
       );
@@ -581,15 +588,21 @@ const cancelBooking = async (req, res) => {
     }
 
     // Update booking
-    await db.query(
+    const cancelled = await db.query(
         `UPDATE bookings 
        SET booking_status = 'cancelled',
            cancellation_reason = $1,
            cancelled_by = 'customer',
            updated_at = NOW()
-       WHERE booking_id = $2`,
-        [cancellation_reason, bookingId]
+       WHERE booking_id = $2 AND user_id = $3 AND status = 'active'
+         AND booking_status = $4
+         AND booking_status IN ('pending', 'confirmed')
+       RETURNING booking_id`,
+        [cancellation_reason, bookingId, customerId, booking.rows[0].booking_status]
     );
+    if (!cancelled.rows.length) {
+      return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
+    }
 
     // Update vendor metrics
     await db.query(

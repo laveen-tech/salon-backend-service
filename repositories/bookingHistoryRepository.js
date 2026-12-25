@@ -112,15 +112,21 @@ async function findCustomerBookings(customerId, { status, page, limit }) {
     return { rows: result.rows, total };
 }
 
+const vendorCustomerFields = `
+        (b.user_id = b.vendor_id) AS is_offline,
+        CASE WHEN b.user_id = b.vendor_id THEN
+          COALESCE(b.guest_name, substring(to_jsonb(b.customer_notes)->>0 from '^Walk-in: (.*?) [|] Phone:'), 'Guest')
+        ELSE up.name END AS customer_name,
+        CASE WHEN b.user_id <> b.vendor_id THEN u.phone_number END AS customer_phone`;
+
 async function findVendorBookings(vendorId, { status, date_from, date_to, booking_date, page, limit }) {
     const offset = (page - 1) * limit;
 
     let query = `
       SELECT
         b.*,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone,
-        COALESCE(u.email) as customer_email,
+        ${vendorCustomerFields},
+        CASE WHEN b.user_id <> b.vendor_id THEN u.email END AS customer_email,
         (SELECT COUNT(*) FROM booking_services bs
          WHERE bs.booking_id = b.booking_id AND bs.status = 'active') as services_count,
         COALESCE(
@@ -180,4 +186,4 @@ async function findVendorBookings(vendorId, { status, date_from, date_to, bookin
     return { rows: result.rows, total };
 }
 
-module.exports = { findCustomerBookings, findVendorBookings };
+module.exports = { vendorCustomerFields, findCustomerBookings, findVendorBookings };

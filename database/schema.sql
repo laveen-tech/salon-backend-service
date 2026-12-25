@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS public.bookings
     user_id integer NOT NULL,
     vendor_id integer NOT NULL,
     booking_date date NOT NULL,
+    guest_name varchar(120),
     total_amount numeric(10, 2) NOT NULL,
     payment_method character varying(20) COLLATE pg_catalog."default",
     payment_status character varying(20) COLLATE pg_catalog."default" DEFAULT 'pending'::character varying,

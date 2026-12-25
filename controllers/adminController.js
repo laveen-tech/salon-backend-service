@@ -2691,12 +2691,12 @@ const updateBookingStatus = async (req, res) => {
     }
     
     updates.push(`updated_at = NOW()`);
-    values.push(id);
+    values.push(id, existingBooking.rows[0].booking_status);
     
     const query = `
       UPDATE bookings 
       SET ${updates.join(', ')}
-      WHERE booking_id = $${counter}
+      WHERE booking_id = $${counter} AND status = 'active' AND booking_status = $${counter + 1}
       RETURNING *
     `;
     
@@ -2710,7 +2710,7 @@ const updateBookingStatus = async (req, res) => {
          (SELECT COALESCE(SUM(duration_minutes),30) FROM booking_services
            WHERE booking_id=b.booking_id AND status='active') AS duration
          FROM bookings b WHERE booking_id=$1 AND status='active' FOR UPDATE`, [id]);
-      const conflict = !current || current.booking_status === 'cancelled'
+      const conflict = !current || current.booking_status !== existingBooking.rows[0].booking_status || current.booking_status === 'cancelled'
         ? 'Booking no longer available.'
         : await reservationError(client, current.vendor_id, current.booking_date,
             current.booking_time, current.duration, id);
@@ -2719,9 +2719,14 @@ const updateBookingStatus = async (req, res) => {
         return res.status(400).json({ success: false, message: conflict });
       }
       result = await client.query(query, values);
+      if (!result.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
+      }
       await client.query('COMMIT');
     } else {
       result = await db.query(query, values);
+      if (!result.rows.length) return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
     }
     
     console.log('✅ Booking status updated successfully');
@@ -2802,9 +2807,11 @@ const cancelBooking = async (req, res) => {
           ELSE payment_status
         END,
         updated_at = NOW()
-      WHERE booking_id = $3
+      WHERE booking_id = $3 AND status = 'active' AND booking_status = $4
+        AND booking_status IN ('pending', 'confirmed')
       RETURNING *
-    `, [cancellation_reason.trim(), cancelled_by, id]);
+    `, [cancellation_reason.trim(), cancelled_by, id, existingBooking.rows[0].booking_status]);
+    if (!result.rows.length) return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
     
     console.log('✅ Booking cancelled successfully');
     

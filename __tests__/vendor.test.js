@@ -502,8 +502,8 @@ describe('GET /api/vendor/dashboard/stats', () => {
     expect(db.query).toHaveBeenCalledTimes(6); // auth + four reads + metrics update
     const aggregate = db.query.mock.calls[1][0];
     expect(aggregate).toContain("COUNT(*) FILTER (WHERE b.booking_status = 'pending')");
-    expect(aggregate).toContain("b.booking_date >= date_trunc('month', CURRENT_DATE)::date");
-    expect(aggregate).toContain("b.booking_date < (date_trunc('month', CURRENT_DATE) + INTERVAL '1 month')::date");
+    expect(aggregate).toContain("b.booking_date >= date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata')::date)::date");
+    expect(aggregate).toContain("b.booking_date < (date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata')::date) + INTERVAL '1 month')::date");
   });
 });
 

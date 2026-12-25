@@ -42,7 +42,7 @@ test('legacy request ID does not require a booking requests table', async () => 
   client.query.mockImplementation(async () => ({ rows: [] }));
   const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
   await createBooking({ user: { userId: 7 }, body: { vendor_id: 20, service_ids: [1],
-    booking_date: '2027-01-05', booking_time: '10:00', request_id: 'test-request-12345' } }, res);
+    booking_date: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10), booking_time: '10:00', request_id: 'test-request-12345' } }, res);
   expect(res.status).toHaveBeenCalledWith(404);
   expect(client.query.mock.calls.some(([sql]) => sql.includes('booking_requests'))).toBe(false);
   expect(client.release).toHaveBeenCalled();

@@ -2,6 +2,7 @@ const { reservationError, lockDay, overlaps, SLOT_INTERVAL } = require('../servi
 const db = require('../config/database');
 const { listVendorMasterServices, listVendorServices } = require('../repositories/serviceCatalogueRepository');
 const { loadNotifications } = require('../services/notificationQueryService');
+const { vendorCustomerFields } = require('../repositories/bookingHistoryRepository');
 const { loadVendorBookings } = require('../services/bookingHistoryService');
 const { getVendorDashboardStats } = require('../services/vendorDashboardService');
 const multer = require('multer');
@@ -13,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const admin = require('../config/firebase');
 const { markShopPartiallyApprovedIfLive, removeVerificationItem } = require('../services/shopVerification');
-const { getISTDateString, addDaysToDateString, getISTDateParts } = require('../config/istDateTime');
+const { getISTDateString, addDaysToDateString, getISTDateParts, getISTBookingStart } = require('../config/istDateTime');
 
 // ============================================
 // VENDOR PROFILE MANAGEMENT
@@ -1014,10 +1015,9 @@ const getBookingDetails = async (req, res) => {
     const booking = await db.query(
         `SELECT 
         b.*,
-        COALESCE(up.name) as customer_name,
-        COALESCE(u.phone_number) as customer_phone,
-        COALESCE(u.email) as customer_email,
-        up.profile_picture as customer_photo
+        ${vendorCustomerFields},
+        CASE WHEN b.user_id <> b.vendor_id THEN u.email END AS customer_email,
+        CASE WHEN b.user_id <> b.vendor_id THEN up.profile_picture END AS customer_photo
       FROM bookings b
       LEFT JOIN users u ON b.user_id = u.user_id
       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
@@ -1189,10 +1189,14 @@ const rejectBooking = async (req, res) => {
                                    ELSE payment_status
                                  END,
            updated_at          = NOW()
-       WHERE booking_id = $2
+       WHERE booking_id = $2 AND vendor_id = $3 AND status = 'active'
+         AND booking_status IN ('pending', 'confirmed') AND booking_status = $4
        RETURNING *`,
-        [rejection_reason, bookingId]
+        [rejection_reason, bookingId, vendorId, booking_status]
     );
+    if (!result.rows.length) {
+      return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
+    }
 
     await db.query(
         `UPDATE vendor_metrics
@@ -1278,10 +1282,14 @@ const completeBooking = async (req, res) => {
            total_amount   = $1,
            payment_status = 'paid',
            updated_at     = NOW()
-       WHERE booking_id = $2
+       WHERE booking_id = $2 AND vendor_id = $3 AND status = 'active'
+         AND booking_status = 'confirmed'
        RETURNING *`,
-        [finalAmount, bookingId]
+        [finalAmount, bookingId, vendorId]
     );
+    if (!result.rows.length) {
+      return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
+    }
 
     await db.query(
         `UPDATE vendor_metrics
@@ -1292,6 +1300,10 @@ const completeBooking = async (req, res) => {
        WHERE vendor_id = $2`,
         [finalAmount, vendorId]
     );
+
+    if (String(customerId) === String(vendorId)) {
+      return res.json({ success: true, message: 'Booking completed successfully.', data: result.rows[0] });
+    }
 
     // In-app notification for customer
     await db.query(
@@ -1372,10 +1384,14 @@ const markNoShow = async (req, res) => {
        SET booking_status = 'no_show',
            customer_notes = $1,
            updated_at = NOW()
-       WHERE booking_id = $2
+       WHERE booking_id = $2 AND vendor_id = $3 AND status = 'active'
+         AND booking_status = 'confirmed'
        RETURNING *`,
-        [customer_notes, bookingId]
+        [customer_notes, bookingId, vendorId]
     );
+    if (!result.rows.length) {
+      return res.status(400).json({ success: false, message: 'Booking status changed. Please refresh and try again.' });
+    }
 
     res.json({
       success: true,
@@ -1390,6 +1406,32 @@ const markNoShow = async (req, res) => {
       message: 'Error marking no-show.',
       error: error.message
     });
+  }
+};
+
+const cancelOfflineBooking = async (req, res) => {
+  try {
+    const vendorId = req.user.userId;
+    const id = Number(req.params.bookingId);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
+    }
+    const result = await db.query(
+      `WITH cancelled AS (
+        UPDATE bookings SET booking_status = 'cancelled', cancelled_by = 'vendor', updated_at = NOW()
+        WHERE booking_id = $1 AND vendor_id = $2 AND user_id = $2 AND status = 'active'
+          AND booking_status = 'confirmed' AND guest_name IS NOT NULL
+        RETURNING booking_id, vendor_id
+      ), metrics AS (
+        UPDATE vendor_metrics SET cancelled_bookings = COALESCE(cancelled_bookings, 0) + 1, updated_at = NOW()
+        WHERE vendor_id IN (SELECT vendor_id FROM cancelled)
+      ) SELECT booking_id FROM cancelled`, [id, vendorId]);
+    if (!result.rows.length) {
+      return res.status(409).json({ success: false, message: 'This offline reservation is no longer available. Refresh bookings.' });
+    }
+    return res.json({ success: true, message: 'Offline booking cancelled.', data: result.rows[0] });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not cancel the offline booking.' });
   }
 };
 
@@ -1414,22 +1456,51 @@ const createOfflineBooking = async (req, res) => {
       customer_notes,
     } = req.body;
 
-    // Validation
-    if (!customer_name || !customer_phone || !booking_date || !booking_time) {
+    const reserve = req.body.reserve === true;
+    if (req.body.reserve !== undefined && typeof req.body.reserve !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'Invalid reservation option.' });
+    }
+    if (reserve) {
+      const start = getISTBookingStart(booking_date, booking_time);
+      if (booking_date !== getISTDateString() || start === null || start <= Date.now() ||
+          !/^([01]?\d|2[0-3]):(00|30)(:00)?$/.test(booking_time)) {
+        return res.status(400).json({ success: false, message: 'Choose an upcoming time today (IST).' });
+      }
+      if (typeof customer_name !== 'string' || !customer_name.trim() || customer_name.trim().length > 120 ||
+          customer_phone !== undefined) {
+        return res.status(400).json({ success: false, message: 'Enter a customer name only, without a phone number.' });
+      }
+    }
+    if (!customer_name || (!reserve && !customer_phone) || !booking_date || !booking_time) {
       return res.status(400).json({
         success: false,
         message: 'Customer name, phone, date, and time are required.'
       });
     }
 
-    if (!services || services.length === 0) {
+    if (!Array.isArray(services) || services.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'At least one service is required.'
       });
     }
 
+    if (reserve && (services.some(s => !Number.isSafeInteger(Number(s?.vendor_service_id)) || Number(s.vendor_service_id) < 1) ||
+        new Set(services.map(s => Number(s.vendor_service_id))).size !== services.length)) {
+      return res.status(400).json({ success: false, message: 'Select distinct valid services.' });
+    }
+
     await client.query('BEGIN');
+    if (reserve) {
+      const shop = await client.query(
+        `SELECT shop_id FROM vendor_shop_details WHERE user_id = $1 AND status = 'active'
+          AND verification_status IN ('approved', 'partially_approved')`, [vendorId]);
+      if (!shop.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ success: false, message: 'Your shop must be approved to reserve bookings.' });
+      }
+    }
+    const selectedServices = [];
 
     // Calculate total price and duration
     let totalPrice = 0;
@@ -1437,10 +1508,11 @@ const createOfflineBooking = async (req, res) => {
 
     for (const service of services) {
       const serviceCheck = await client.query(
-          `SELECT vs.price, sm.default_duration_minutes 
+          `SELECT vs.price, vs.service_id, sm.service_name, sm.default_duration_minutes
          FROM vendor_services vs
          INNER JOIN services_master sm ON vs.service_id = sm.service_id
-         WHERE vs.vendor_service_id = $1 AND vs.vendor_id = $2 AND vs.status = 'active'`,
+         WHERE vs.vendor_service_id = $1 AND vs.vendor_id = $2 AND vs.status = 'active'
+           ${reserve ? "AND vs.is_available = true AND sm.status = 'active' AND sm.is_available = true" : ''}`,
           [service.vendor_service_id, vendorId]
       );
 
@@ -1452,6 +1524,7 @@ const createOfflineBooking = async (req, res) => {
         });
       }
 
+      selectedServices.push(serviceCheck.rows[0]);
       totalPrice += parseFloat(serviceCheck.rows[0].price);
       totalDuration += parseInt(serviceCheck.rows[0].default_duration_minutes);
     }
@@ -1462,10 +1535,14 @@ const createOfflineBooking = async (req, res) => {
       return res.status(400).json({ success: false, message: timingError });
     }
 
-    // Build customer_notes JSON — stores walk-in customer info
-    // since the bookings table has no offline_customer_name/phone columns.
+    if (reserve && getISTBookingStart(booking_date, booking_time) <= Date.now()) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Choose an upcoming time today (IST).' });
+    }
+
+    // Only the legacy completed-visit flow stores guest details in notes.
     // Format: "Walk-in: <name> | <phone> | <notes>"
-    const walkinInfo = [
+    const walkinInfo = reserve ? null : [
       `Walk-in: ${customer_name}`,
       `Phone: ${customer_phone}`,
       customer_notes ? `Note: ${customer_notes}` : null,
@@ -1473,8 +1550,14 @@ const createOfflineBooking = async (req, res) => {
         .filter(Boolean)
         .join(' | ');
 
-    // Create booking — fixed parameter numbers ($1 through $7)
-    const bookingResult = await client.query(
+    // A reservation is paid only when the vendor completes the visit.
+    const bookingResult = reserve ? await client.query(
+      `INSERT INTO bookings (vendor_id, user_id, booking_date, booking_time, total_amount,
+        booking_status, payment_method, payment_status, guest_name, status, created_at, updated_at)
+       VALUES ($1, $1, $2, $3, $4, 'confirmed', 'cash', 'pending', $5, 'active', NOW(), NOW())
+       RETURNING booking_id, vendor_id, booking_date, booking_time, total_amount, booking_status, payment_method, payment_status`,
+      [vendorId, booking_date, booking_time, totalPrice, customer_name.trim()]
+    ) : await client.query(
         `INSERT INTO bookings (
         vendor_id,
         user_id,
@@ -1505,18 +1588,10 @@ const createOfflineBooking = async (req, res) => {
 
     // Add booking services
     let serviceStart = booking_time;
-    for (const service of services) {
-      const serviceData = await client.query(
-          `SELECT vs.price, sm.service_name, sm.default_duration_minutes
-     FROM vendor_services vs
-     INNER JOIN services_master sm ON vs.service_id = sm.service_id
-     WHERE vs.vendor_service_id = $1`,
-          [service.vendor_service_id]
-      );
-
-      if (!serviceData.rows.length) throw new Error('Service unavailable during booking');
+    for (const [index, service] of services.entries()) {
+      const serviceData = selectedServices[index];
       const [hour, minute] = serviceStart.split(':').map(Number);
-      const end = hour * 60 + minute + Number(serviceData.rows[0].default_duration_minutes);
+      const end = hour * 60 + minute + Number(serviceData.default_duration_minutes);
       const serviceEnd = String(Math.floor(end / 60)).padStart(2, '0') + ':' + String(end % 60).padStart(2, '0');
 
       await client.query(
@@ -1531,11 +1606,11 @@ const createOfflineBooking = async (req, res) => {
       created_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
           [
-            booking.booking_id,                               // $1
-            service.vendor_service_id,                        // $2
-            serviceData.rows[0].service_name,                 // $3
-            serviceData.rows[0].price,                        // $4
-            serviceData.rows[0].default_duration_minutes,     // $5
+            booking.booking_id,
+            reserve ? serviceData.service_id : service.vendor_service_id,
+            serviceData.service_name,
+            serviceData.price,
+            serviceData.default_duration_minutes,
             serviceStart,
             serviceEnd,
           ]
@@ -1543,8 +1618,13 @@ const createOfflineBooking = async (req, res) => {
       serviceStart = serviceEnd;
     }
 
-    // Update vendor metrics
-    await client.query(
+    // Record revenue only on completion for reservations.
+    if (reserve) {
+      await client.query(
+        `UPDATE vendor_metrics SET total_bookings = COALESCE(total_bookings, 0) + 1,
+         last_booking_date = $2, updated_at = NOW() WHERE vendor_id = $1`, [vendorId, booking_date]);
+    } else {
+      await client.query(
         `UPDATE vendor_metrics 
        SET total_bookings    = COALESCE(total_bookings, 0)    + 1,
            completed_bookings = COALESCE(completed_bookings, 0) + 1,
@@ -1553,7 +1633,8 @@ const createOfflineBooking = async (req, res) => {
            updated_at        = NOW()
        WHERE vendor_id = $2`,
         [totalPrice, vendorId]
-    );
+      );
+    }
 
     await client.query('COMMIT');
 
@@ -1562,18 +1643,18 @@ const createOfflineBooking = async (req, res) => {
       message: 'Offline booking created successfully.',
       data: {
         ...booking,
-        customer_name,
-        customer_phone,
+        customer_name: reserve ? customer_name.trim() : customer_name,
+        is_offline: true,
+        ...(reserve ? {} : { customer_phone }),
       }
     });
 
   } catch (error) {
     await client.query('ROLLBACK');
-    console.error('Create offline booking error:', error);
+    console.error('Create offline booking error:', error.code);
     res.status(500).json({
       success: false,
-      message: 'Error creating offline booking.'+req.user.userId,
-      error: error.message
+      message: 'Could not create the offline booking. Please try again.'
     });
   } finally {
     client.release();
@@ -2535,8 +2616,9 @@ RETURNING closure_id;`,
       );
       const shopName = shopRow.rows[0]?.shop_name;
 
+      conflictingBookings = 0;
       for (const row of conflictRows.rows) {
-        await client.query(
+        const cancelled = await client.query(
             `UPDATE bookings
            SET booking_status      = 'cancelled',
                cancellation_reason = $1,
@@ -2546,14 +2628,19 @@ RETURNING closure_id;`,
                                        ELSE payment_status
                                      END,
                updated_at          = NOW()
-           WHERE booking_id = $2`,
+           WHERE booking_id = $2 AND vendor_id = $3 AND status = 'active'
+             AND booking_status IN ('confirmed', 'pending')
+           RETURNING booking_id`,
             [
               block_full_day
                   ? 'Vendor marked this day as a holiday.'
                   : `Vendor blocked ${start_time}–${end_time} on this date.`,
               row.booking_id,
+              vendorId,
             ]
         );
+        if (!cancelled.rows.length) continue;
+        conflictingBookings++;
 
         // Notify customer — fire-and-forget, don't block commit
         _notifyCustomerBookingUpdate({
@@ -2926,6 +3013,7 @@ module.exports = {
   completeBooking,
   markNoShow,
   createOfflineBooking,
+  cancelOfflineBooking,
 
   // Dashboard
   getDashboardStats,
