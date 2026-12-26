@@ -1,5 +1,5 @@
 const db = require('../config/database');
-const { getAvailableSlots, shopTimingError } = require('../services/slotService');
+const { getAvailableSlots, shopTimingError, reservationError } = require('../services/slotService');
 const { createBooking } = require('../controllers/customerController');
 const { acceptBooking, createOfflineBooking } = require('../controllers/vendorController');
 
@@ -66,4 +66,18 @@ test('offline POST rejects break overlap before insert', async () => {
   await createOfflineBooking({user:{userId:20}, body:{customer_name:'Walk-in', customer_phone:'test', booking_date:'2026-12-20', booking_time:'12:30', services:[{vendor_service_id:1}]}},reply);
   expect(reply.status).toHaveBeenCalledWith(400);
   expect(client.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO bookings'))).toBe(false);
+});
+
+test.each([
+  ['13:00', 15, 'break'],
+  ['12:30', 45, 'break'],
+  ['12:30', 15, null],
+  ['14:00', 15, null],
+  ['15:00', 15, 'blocked'],
+])('new reservations at %s for %i minutes respect the full grid', async (time, duration, expected) => {
+  const client = { query: jest.fn().mockResolvedValueOnce({ rows: [] })
+    .mockResolvedValueOnce({ rows: [{ ...shop, blocks: ['Block: 15:15 - 16:00'] }] }) };
+  const error = await reservationError(client, 20, '2026-12-20', time, duration);
+  if (expected) expect(error).toContain(expected);
+  else expect(error).toBeNull();
 });

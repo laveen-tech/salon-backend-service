@@ -34,7 +34,7 @@ function overlaps(start, end, otherStart, otherEnd) {
     return start < otherEnd && end > otherStart;
 }
 
-function shopTimingError(shop, startTime, durationMinutes) {
+function shopTimingError(shop, startTime, durationMinutes, gridEnd) {
     const start = toMins(startTime);
     const end = start + Number(durationMinutes);
     if (!startTime || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
@@ -47,7 +47,7 @@ function shopTimingError(shop, startTime, durationMinutes) {
         return 'Booking would end after closing time. Please choose an earlier slot.';
     }
     if (shop.break_start_time && shop.break_end_time &&
-        overlaps(start, end, toMins(shop.break_start_time), toMins(shop.break_end_time))) {
+        overlaps(start, gridEnd ?? end, toMins(shop.break_start_time), toMins(shop.break_end_time))) {
         return 'Booking overlaps the shop break time. Please choose another slot.';
     }
     return null;
@@ -324,13 +324,19 @@ async function reservationError(client, vendorId, date, time, duration, excludeI
         FROM vendor_shop_details WHERE user_id=$1 AND status='active'
     `, [vendorId, date, excludeId]);
     if (!shop || shop.weekly_off || shop.holiday) return 'Shop is closed on this date.';
-    const error = shopTimingError(shop, time, duration);
-    if (error) return error;
+    // A new booking needs every grid cell it touches to be clear of breaks
+    // and blocks. Rechecking an existing booking uses its original duration.
     const start = toMins(time);
+    const gridEnd = excludeId === null
+        ? Math.min(shop.close_time ? toMins(shop.close_time) : 1440,
+            start + Math.ceil(duration / SLOT_INTERVAL) * SLOT_INTERVAL)
+        : start + Number(duration);
+    const error = shopTimingError(shop, time, duration, gridEnd);
+    if (error) return error;
     const end = start + Number(duration);
     for (const reason of shop.blocks || []) {
         const range = /Block:\s*(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/.exec(reason);
-        if (range && overlaps(start, end, toMins(range[1]), toMins(range[2]))) {
+        if (range && overlaps(start, gridEnd, toMins(range[1]), toMins(range[2]))) {
             return 'Selected time overlaps a blocked slot.';
         }
     }
