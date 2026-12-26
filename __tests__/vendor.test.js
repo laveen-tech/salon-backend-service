@@ -760,6 +760,8 @@ describe('GET /api/vendor/bookings', () => {
     expect(db.query).toHaveBeenCalledTimes(3);
     const [sql, params] = db.query.mock.calls[2];
     expect(sql).toContain(condition);
+    expect(sql).toContain(dates.booking_date ? "AT TIME ZONE 'Asia/Kolkata'" : 'b.booking_date DESC');
+    expect(sql).toContain(dates.booking_date ? 'b.booking_time ASC' : 'b.booking_time DESC');
     expect(params).toEqual([20, 'confirmed', ...dateParams, '5', 5]);
   });
 
@@ -906,7 +908,9 @@ describe('PUT /api/vendor/bookings/:bookingId/reject', () => {
       .mockResolvedValueOnce({ rows: [mockBooking] })
       .mockResolvedValueOnce({ rows: [{ ...mockBooking, booking_status: 'cancelled' }] }) // UPDATE
       .mockResolvedValueOnce({ rows: [] })                                                  // UPDATE vendor_metrics
-      .mockResolvedValueOnce({ rows: [{ shop_name: 'Style Studio' }] });                   // shop name
+      .mockResolvedValueOnce({ rows: [{ shop_name: 'Style Studio' }] })
+      .mockResolvedValueOnce({ rows: [{ name: 'Priya' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
     const res = await request(app)
       .put('/api/vendor/bookings/200/reject')
@@ -915,6 +919,9 @@ describe('PUT /api/vendor/bookings/:bookingId/reject', () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
+    expect(res.body.message).toBe('Booking cancelled successfully.');
+    expect(db.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO notifications'))[1])
+      .toEqual([10, 'Booking cancelled by the salon', 'Your booking at Style Studio was cancelled. Reason: Fully booked', 'booking_cancelled']);
   });
 
   test('should return 400 when rejection_reason is missing', async () => {

@@ -178,7 +178,11 @@ async function findVendorBookings(vendorId, { status, date_from, date_to, bookin
     const total = parseInt(countResult.rows[0].count);
 
     // Add pagination
-    query += ` ORDER BY b.booking_date DESC, b.booking_time DESC LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
+    const order = booking_date
+      ? `CASE WHEN (b.booking_date + b.booking_time) >= (NOW() AT TIME ZONE 'Asia/Kolkata')
+              THEN 0 ELSE 1 END, b.booking_time ASC, b.booking_id ASC`
+      : 'b.booking_date DESC, b.booking_time DESC';
+    query += ` ORDER BY ${order} LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
     params.push(limit, offset);
 
     const result = await db.query(query, params);

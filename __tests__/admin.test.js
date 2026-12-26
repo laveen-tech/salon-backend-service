@@ -406,7 +406,7 @@ describe('PUT /api/admin/vendors/:id/verification', () => {
     db.__mockClient.query
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
-      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ approved_images: 1, approved_proofs: 1, rejected_count: 0, pending_count: 0 }] })
       .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] })
       .mockResolvedValueOnce({ rows: [] });
 

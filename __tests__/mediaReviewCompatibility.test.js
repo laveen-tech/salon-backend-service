@@ -30,7 +30,7 @@ describe('vendor review API compatibility', () => {
     db.__mockClient.query
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
-      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ approved_images: 1, approved_proofs: 1, rejected_count: 0, pending_count: 0 }] })
       .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'approved' }] })
       .mockResolvedValueOnce({ rows: [] });
 
@@ -53,7 +53,7 @@ describe('vendor review API compatibility', () => {
     db.__mockClient.query
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
-      .mockResolvedValueOnce({ rows: [{ rejected_count: 0, pending_count: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ approved_images: 1, approved_proofs: 1, rejected_count: 0, pending_count: 1 }] })
       .mockResolvedValueOnce({ rows: [{ user_id: 20, verification_status: 'partially_approved' }] })
       .mockResolvedValueOnce({ rows: [] });
 
@@ -64,6 +64,21 @@ describe('vendor review API compatibility', () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.body.data.verification_status).toBe('partially_approved');
+  });
+
+  test.each([[0, 0], [0, 1], [1, 0]])('blocks approval with %i images and %i proofs', async (images, proofs) => {
+    const headers = authenticateRequest();
+    db.query.mockResolvedValueOnce({ rows: [{ user_id: 20 }] });
+    db.__mockClient.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ shop_id: 1, verification_status: 'pending' }] })
+      .mockResolvedValueOnce({ rows: [{ approved_images: images, approved_proofs: proofs, rejected_count: 0, pending_count: 0 }] });
+    const response = await request(app).put('/api/admin/vendors/20/verification')
+      .set(headers).send({ status: 'approved' });
+    expect(response.statusCode).toBe(400);
+    expect(response.body.message).toContain('approved shop image');
+    expect(db.__mockClient.query).toHaveBeenCalledWith('ROLLBACK');
+    expect(db.__mockClient.query.mock.calls.some(([sql]) => sql.includes('UPDATE vendor_shop_details'))).toBe(false);
   });
 
   test('keeps item-review response shape and leaves final shop review to the admin', async () => {

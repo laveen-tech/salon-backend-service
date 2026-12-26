@@ -1149,7 +1149,8 @@ const rejectBooking = async (req, res) => {
   try {
     const vendorId = req.user.userId;
     const { bookingId } = req.params;
-    const { rejection_reason } = req.body;
+    const rejection_reason = typeof req.body.rejection_reason === 'string'
+      ? req.body.rejection_reason.trim() : '';
 
     if (!rejection_reason) {
       return res.status(400).json({
@@ -1171,6 +1172,9 @@ const rejectBooking = async (req, res) => {
 
     const { booking_status, user_id: customerId } = booking.rows[0];
 
+    if (String(customerId) === String(vendorId)) {
+      return res.status(400).json({ success: false, message: 'Use offline cancellation for this booking.' });
+    }
     if (booking_status === 'cancelled') {
       return res.status(400).json({ success: false, message: 'Booking is already cancelled.' });
     }
@@ -1215,14 +1219,14 @@ const rejectBooking = async (req, res) => {
     _notifyCustomerBookingUpdate({
       customerId,
       bookingId,
-      status:     'rejected',
+      status: booking_status === 'confirmed' ? 'cancelled' : 'rejected',
       vendorNotes: rejection_reason,
       shopName,
     }).catch(err => console.error('⚠️ rejectBooking notify failed:', err.message));
 
     res.json({
       success: true,
-      message: 'Booking rejected successfully.',
+      message: booking_status === 'confirmed' ? 'Booking cancelled successfully.' : 'Booking rejected successfully.',
       data: result.rows[0],
     });
   } catch (error) {
@@ -2325,7 +2329,7 @@ const updateFCMToken = async (req, res) => {
 const _notifyCustomerBookingUpdate = async ({
                                               customerId,
                                               bookingId,
-                                              status,         // 'confirmed' | 'rejected' | 'completed'
+                                              status,         // 'confirmed' | 'rejected' | 'cancelled' | 'completed'
                                               vendorNotes,
                                               shopName,
                                             }) => {
@@ -2351,6 +2355,11 @@ const _notifyCustomerBookingUpdate = async ({
             ? `Your booking at ${shopName} has been confirmed.`
             : 'Your booking has been confirmed by the salon.';
         if (vendorNotes) body += ` Note: ${vendorNotes}`;
+        break;
+      case 'cancelled':
+        title = 'Booking cancelled by the salon';
+        body = shopName ? `Your booking at ${shopName} was cancelled.` : 'Your booking was cancelled.';
+        if (vendorNotes) body += ` Reason: ${vendorNotes}`;
         break;
       case 'rejected':
         title = '❌ Booking Rejected';

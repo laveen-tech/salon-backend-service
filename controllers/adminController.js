@@ -559,7 +559,11 @@ const updateVendorVerification = async (req, res) => {
     if (finalStatus !== 'rejected') {
       const itemCounts = await client.query(
         `SELECT COUNT(*) FILTER (WHERE verification_status = 'rejected')::int AS rejected_count,
-                COUNT(*) FILTER (WHERE verification_status = 'pending')::int AS pending_count
+                COUNT(*) FILTER (WHERE verification_status = 'pending')::int AS pending_count,
+                COUNT(*) FILTER (WHERE verification_status = 'approved'
+                  AND document_type IN ('shop_profile_image', 'shop_gallery_image'))::int AS approved_images,
+                COUNT(*) FILTER (WHERE verification_status = 'approved'
+                  AND document_type IN ('business_license', 'identity_proof'))::int AS approved_proofs
          FROM vendor_documents
          WHERE vendor_id = $1 AND status = 'active' AND deleted_at IS NULL`,
         [id]
@@ -574,6 +578,14 @@ const updateVendorVerification = async (req, res) => {
         });
       }
 
+      const { approved_images, approved_proofs } = itemCounts.rows[0];
+      if (!approved_images || !approved_proofs) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          message: 'Approval requires at least one approved shop image and one approved proof (shop license or identity proof).'
+        });
+      }
       storedStatus = pendingCount > 0 ? 'partially_approved' : 'approved';
     }
 

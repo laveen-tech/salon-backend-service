@@ -18,6 +18,12 @@ const db = require('../config/database');
 
 const SLOT_INTERVAL = 30; // minutes
 
+function bookingCapacity(shop) {
+    const seats = Number(shop.no_of_seats) || 1;
+    const workers = Number(shop.no_of_workers) || seats;
+    return Math.max(1, Math.min(seats, workers));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -104,7 +110,7 @@ async function getAvailableSlots(shopId, date) {
        vsd.break_start_time,
        vsd.break_end_time,
        vsd.weekly_holiday,
-       vsd.no_of_seats,
+       vsd.no_of_seats, vsd.no_of_workers,
        vsd.verification_status
      FROM vendor_shop_details vsd
      JOIN users u ON u.user_id = vsd.user_id AND u.status = 'active' AND u.user_type = 'VENDOR'
@@ -222,7 +228,7 @@ async function getAvailableSlots(shopId, date) {
     const closeMins = toMins(shop.close_time);
     const brkStart  = shop.break_start_time ? toMins(shop.break_start_time) : null;
     const brkEnd    = shop.break_end_time   ? toMins(shop.break_end_time)   : null;
-    const seats     = Number(shop.no_of_seats) || 1;
+    const seats     = bookingCapacity(shop);
 
     const slots = [];
 
@@ -306,7 +312,7 @@ async function reservationError(client, vendorId, date, time, duration, excludeI
     if (!/^([01]?\d|2[0-3]):[0-5]\d(:00)?$/.test(time)) return 'Invalid booking time.';
     await lockDay(client, vendorId, date);
     const { rows: [shop] } = await client.query(`
-        SELECT open_time, close_time, break_start_time, break_end_time, no_of_seats,
+        SELECT open_time, close_time, break_start_time, break_end_time, no_of_seats, no_of_workers,
           lower(trim(weekly_holiday)) = lower(to_char($2::date, 'FMDay')) AS weekly_off,
           EXISTS (SELECT 1 FROM vendor_holidays WHERE vendor_id=$1
             AND holiday_date=$2 AND status='active') AS holiday,
@@ -350,10 +356,11 @@ async function reservationError(client, vendorId, date, time, duration, excludeI
         }
     }
     events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const capacity = bookingCapacity(shop);
     let occupied = 0;
     for (const [, change] of events) {
         occupied += change;
-        if (occupied >= (shop.no_of_seats || 1)) return 'Selected time slot is not available.';
+        if (occupied >= capacity) return 'Selected time slot is not available.';
     }
     return null;
 }

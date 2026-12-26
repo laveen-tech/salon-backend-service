@@ -110,6 +110,16 @@ test('blocked time skips a booking completed concurrently and reports zero cance
   expect(db.query).toHaveBeenCalledTimes(1);
 });
 
+test('available slots use the lesser of worker and chair counts', async () => {
+  db.query.mockReset()
+    .mockResolvedValueOnce({ rows: [{ vendor_id: 20, no_of_seats: 4, no_of_workers: 2, open_time: '10:00', close_time: '12:00' }] })
+    .mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [] })
+    .mockResolvedValueOnce({ rows: [{ booking_time: '10:00', total_duration: 60 }, { booking_time: '10:30', total_duration: 30, is_offline: true }] });
+  const result = await require('../services/slotService').getAvailableSlots(42, futureDate());
+  expect(result.totalSeats).toBe(2);
+  expect(result.slots.map(s => s.available_seats)).toEqual([1, 0, 2, 2]);
+});
+
 test('customer slot discovery excludes shops outside approved states', async () => {
   db.query.mockResolvedValueOnce({ rows: [] });
   const result = await require('../services/slotService').getAvailableSlots(42, futureDate());

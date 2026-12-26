@@ -102,6 +102,7 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
         vsd.break_end_time,
         vsd.weekly_holiday,
         vsd.no_of_seats,
+        vsd.no_of_workers,
         vm.average_rating,
         vm.total_reviews,
         vm.total_bookings,
