@@ -219,7 +219,7 @@ describe('GET /api/customer/shops/:shopId', () => {
     dc();
     const image = { document_id: 2, document_url: 'cover.jpg', is_primary: true };
     const service = { vendor_service_id: 1, service_name: 'Haircut', price: 250 };
-    const review = { review_id: 3, rating: 5 };
+    const review = { review_id: 3, rating: 5, customer_name: 'Priya Shah', customer_photo: 'private.jpg' };
     let resolveImages;
     db.query
       .mockResolvedValueOnce({ rows: [mockShop] })
@@ -240,7 +240,12 @@ describe('GET /api/customer/shops/:shopId', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('shop_id');
-    expect(res.body.data).toEqual({ ...mockShop, images: [image], services: [service], reviews: [review] });
+    expect(res.body.data).toEqual({
+      ...mockShop, images: [image], services: [service],
+      reviews: [{ review_id: 3, rating: 5, customer_name: 'Priya S.' }]
+    });
+    expect(db.query.mock.calls[1][0]).not.toMatch(/phone_number|owner_name/);
+    expect(db.query.mock.calls[4][0]).not.toContain('profile_picture');
     expect(db.query).toHaveBeenCalledTimes(5); // auth + four reads
   });
 
@@ -339,7 +344,7 @@ describe('POST /api/customer/bookings', () => {
       .mockResolvedValueOnce({ rows: [] })                                                // BEGIN
       .mockResolvedValueOnce({ rows: [{ user_id: 5 }] })                                 // vendorCheck
       .mockResolvedValueOnce({ rows: [{ no_of_seats: 2, shop_id: 1 }] })                 // shopDetails
-      .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_id: 1, price: 250, service_name: 'Haircut', default_duration_minutes: 30 }] }) // serviceRow
+      .mockResolvedValueOnce({ rows: [{ vendor_service_id: 1, service_id: 1, price: 250, service_name: 'Haircut', default_duration_minutes: 60 }] }) // serviceRow
       .mockResolvedValueOnce({ rows: [{}] }) // day lock
       .mockResolvedValueOnce({ rows: [{ close_time: '21:00:00' }] })                     // shopHours
       .mockResolvedValueOnce({ rows: [{ booking_id: 100 }] })                            // INSERT booking
@@ -374,6 +379,10 @@ describe('POST /api/customer/bookings', () => {
     expect(res.statusCode).toBe(201);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('booking_id');
+    const [lookup] = mockClient.query.mock.calls.find(([sql]) => sql.includes('FROM vendor_services vs'));
+    expect(lookup).toContain('COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30)');
+    const [, values] = mockClient.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO booking_services'));
+    expect(values.slice(-2)).toEqual(['11:00:00', 60]);
   });
 
   test('should return 400 when vendor_id is missing', async () => {
@@ -446,6 +455,18 @@ describe('GET /api/customer/bookings', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/customer/bookings/:bookingId', () => {
+  test.each(['confirmed', 'pending', 'cancelled', 'completed', 'no_show'])(
+    'only confirmed customers receive the salon phone (%s)', async status => {
+      dc();
+      const phone = '+919000000001';
+      db.query.mockResolvedValueOnce({ rows: [{ ...mockBooking, booking_status: status, vendor_phone: phone }] })
+        .mockResolvedValueOnce({ rows: [] });
+      const res = await request(app).get('/api/customer/bookings/100').set(authHeader(makeCustomerToken(10)));
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data.vendor_phone).toBe(status === 'confirmed' ? phone : null);
+      expect(db.query.mock.calls[1][0]).toContain('b.user_id = $2');
+    }
+  );
   test('should return booking details for valid bookingId', async () => {
     // Arrange
     const token = makeCustomerToken(10);

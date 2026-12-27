@@ -20,7 +20,6 @@ async function findCustomerBookings(customerId, { status, page, limit }) {
     b.payment_status,
     b.payment_method,
     cp.name AS customer_name,
-    cu.phone_number AS customer_phone,
     vsd.shop_name,
     TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
     
@@ -116,8 +115,22 @@ const vendorCustomerFields = `
         (b.user_id = b.vendor_id) AS is_offline,
         CASE WHEN b.user_id = b.vendor_id THEN
           COALESCE(b.guest_name, substring(to_jsonb(b.customer_notes)->>0 from '^Walk-in: (.*?) [|] Phone:'), 'Guest')
-        ELSE up.name END AS customer_name,
-        CASE WHEN b.user_id <> b.vendor_id THEN u.phone_number END AS customer_phone`;
+        ELSE up.name END AS customer_name`;
+
+// Legacy walk-ins embedded a phone number in the notes field.
+function vendorBookingResponse(row, { details = false } = {}) {
+  const booking = { ...row };
+  delete booking.customer_email;
+  delete booking.customer_photo;
+  const offline = booking.is_offline || booking.user_id === booking.vendor_id;
+  if (!details || booking.booking_status !== 'confirmed' || offline) {
+    delete booking.customer_phone;
+  }
+  if (offline) {
+    delete booking.customer_notes;
+  }
+  return booking;
+}
 
 async function findVendorBookings(vendorId, { status, date_from, date_to, booking_date, page, limit }) {
     const offset = (page - 1) * limit;
@@ -126,7 +139,6 @@ async function findVendorBookings(vendorId, { status, date_from, date_to, bookin
       SELECT
         b.*,
         ${vendorCustomerFields},
-        CASE WHEN b.user_id <> b.vendor_id THEN u.email END AS customer_email,
         (SELECT COUNT(*) FROM booking_services bs
          WHERE bs.booking_id = b.booking_id AND bs.status = 'active') as services_count,
         COALESCE(
@@ -140,15 +152,16 @@ async function findVendorBookings(vendorId, { status, date_from, date_to, bookin
           '[]'::json
         ) as services
       FROM bookings b
-      LEFT JOIN users u ON b.user_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
+      LEFT JOIN user_profiles up ON b.user_id = up.user_id AND up.is_current = true
       WHERE b.vendor_id = $1 AND b.status = 'active'
     `;
 
     const params = [vendorId];
     let paramCount = 2;
 
-    if (status) {
+    if (status === 'cancelled') {
+      query += " AND b.booking_status IN ('cancelled', 'canceled')";
+    } else if (status) {
       query += ` AND b.booking_status = $${paramCount}`;
       params.push(status);
       paramCount++;
@@ -181,13 +194,13 @@ async function findVendorBookings(vendorId, { status, date_from, date_to, bookin
     const order = booking_date
       ? `CASE WHEN (b.booking_date + b.booking_time) >= (NOW() AT TIME ZONE 'Asia/Kolkata')
               THEN 0 ELSE 1 END, b.booking_time ASC, b.booking_id ASC`
-      : 'b.booking_date DESC, b.booking_time DESC';
+      : 'b.booking_date DESC, b.booking_time DESC, b.booking_id DESC';
     query += ` ORDER BY ${order} LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
     params.push(limit, offset);
 
     const result = await db.query(query, params);
 
-    return { rows: result.rows, total };
+    return { rows: result.rows.map(vendorBookingResponse), total };
 }
 
-module.exports = { vendorCustomerFields, findCustomerBookings, findVendorBookings };
+module.exports = { vendorCustomerFields, vendorBookingResponse, findCustomerBookings, findVendorBookings };

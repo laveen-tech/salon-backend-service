@@ -146,6 +146,7 @@ describe('Same-day offline reservations', () => {
     client.query.mockImplementation(async sql => {
       if (sql.includes('SELECT shop_id')) return { rows: [{ shop_id: 7 }] };
       if (sql.includes('FROM vendor_services vs')) {
+        expect(sql).toContain('COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30)');
         return { rows: [{ service_id: 5, service_name: 'Haircut', price: 350, default_duration_minutes: 60 }] };
       }
       if (sql.includes('SELECT open_time, close_time')) {

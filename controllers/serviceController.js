@@ -261,7 +261,7 @@ const getVendorServices = async (req, res) => {
     const { vendorId } = req.params;
 
     const result = await db.query(
-      `SELECT vs.*, sm.service_name, sm.service_description, sm.default_duration_minutes, sm.service_type
+      `SELECT vs.*, sm.service_name, sm.service_description, COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) AS default_duration_minutes, sm.service_type
        FROM vendor_services vs
        JOIN services_master sm ON vs.service_id = sm.service_id
        WHERE vs.vendor_id = $1 AND vs.deleted_at IS NULL

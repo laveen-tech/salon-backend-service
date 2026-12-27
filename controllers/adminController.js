@@ -466,7 +466,7 @@ const getVendorById = async (req, res) => {
     // Get vendor services
     const servicesResult = await db.query(
       `SELECT vs.vendor_service_id, vs.price, vs.is_available,
-              sm.service_id, sm.service_name, sm.service_description, sm.default_duration_minutes
+              sm.service_id, sm.service_name, sm.service_description, COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) AS default_duration_minutes
        FROM vendor_services vs
        JOIN services_master sm ON vs.service_id = sm.service_id
        WHERE vs.vendor_id = $1 AND vs.deleted_at IS NULL
@@ -2854,7 +2854,7 @@ const getVendorServicesForBooking = async (req, res) => {
         vs.service_id,
         sm.service_name,
         sm.service_description as description,
-        sm.default_duration_minutes as duration_minutes,
+        COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) as duration_minutes,
         vs.price,
         sm.category,
         vs.is_available

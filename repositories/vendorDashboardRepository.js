@@ -50,8 +50,7 @@ async function getVendorDashboardRows(vendorId) {
         b.booking_status,
         ${vendorCustomerFields}
        FROM bookings b
-       LEFT JOIN users u ON b.user_id = u.user_id
-       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
+       LEFT JOIN user_profiles up ON b.user_id = up.user_id AND up.is_current = true
        WHERE b.vendor_id = $1 
          AND b.booking_date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
          AND b.status = 'active'
@@ -77,8 +76,7 @@ async function getVendorDashboardRows(vendorId) {
         b.booking_status,
         ${vendorCustomerFields}
       FROM bookings b
-      LEFT JOIN users u ON b.user_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
+      LEFT JOIN user_profiles up ON b.user_id = up.user_id AND up.is_current = true
       WHERE b.vendor_id = $1
         AND (
           b.booking_date > (NOW() AT TIME ZONE 'Asia/Kolkata')::date

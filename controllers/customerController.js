@@ -55,13 +55,9 @@ const getDashboardStats = async (req, res) => {
         b.booking_status,
         vsd.shop_name,
         vsd.shop_address,
-        vsd.city,
-        up.name as vendor_name,
-        u.phone_number as vendor_phone
+        vsd.city
       FROM bookings b
       INNER JOIN vendor_shop_details vsd ON b.vendor_id = vsd.user_id
-      LEFT JOIN users u ON b.vendor_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
       WHERE b.user_id = $1 
         AND b.booking_status = 'confirmed'
         AND b.booking_date >= CURRENT_DATE
@@ -336,7 +332,7 @@ const createBooking = async (req, res) => {
     for (const serviceId of serviceIdsList) {
       const serviceRow = await client.query(
           `SELECT vs.vendor_service_id, vs.service_id, vs.price, sm.service_name,
-                sm.default_duration_minutes
+                COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) AS default_duration_minutes
          FROM vendor_services vs
          JOIN services_master sm ON sm.service_id = vs.service_id
          WHERE (vs.vendor_service_id = $1 OR vs.service_id = $1)
@@ -406,7 +402,7 @@ const createBooking = async (req, res) => {
         b.payment_status, b.payment_method,
         CAST(b.total_amount AS DECIMAL(10,2)) AS total_price,
         $1::INTEGER AS total_duration,
-        cp.name AS customer_name, cu.phone_number AS customer_phone,
+        cp.name AS customer_name,
         vsd.shop_name,
         TO_CHAR((b.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
        FROM bookings b
@@ -494,8 +490,8 @@ const getBookingDetails = async (req, res) => {
         vsd.state,
         vsd.latitude,
         vsd.longitude,
-        up.name as vendor_name,
-        u.phone_number as vendor_phone,
+        CASE WHEN b.booking_status = 'confirmed' AND u.status = 'active'
+             THEN u.phone_number END AS vendor_phone,
         (SELECT document_url FROM vendor_documents
          WHERE vendor_id = b.vendor_id
            AND document_type = 'shop_profile_image'
@@ -505,7 +501,6 @@ const getBookingDetails = async (req, res) => {
       FROM bookings b
       INNER JOIN vendor_shop_details vsd ON b.vendor_id = vsd.user_id
       LEFT JOIN users u ON b.vendor_id = u.user_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
       WHERE b.booking_id = $1 AND b.user_id = $2 AND b.status = 'active'`,
         [bookingId, customerId]
     );
@@ -530,6 +525,8 @@ const getBookingDetails = async (req, res) => {
       message: "Loaded",
       data: {
         ...booking.rows[0],
+        vendor_phone: booking.rows[0].booking_status === 'confirmed'
+          ? booking.rows[0].vendor_phone : null,
         services: services.rows
       }
     });
@@ -935,7 +932,7 @@ const _notifyVendorNewBooking = async ({
 
     // ── 2. Resolve customer name ─────────────────────────────────────────
     const customerRow = await db.query(
-        `SELECT up.name, u.phone_number
+        `SELECT up.name
        FROM user_profiles up
        JOIN users u ON u.user_id = up.user_id
        WHERE up.user_id = $1 AND up.is_current = true`,

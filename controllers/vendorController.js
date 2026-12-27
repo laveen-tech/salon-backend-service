@@ -2,7 +2,8 @@ const { reservationError, lockDay, overlaps, SLOT_INTERVAL } = require('../servi
 const db = require('../config/database');
 const { listVendorMasterServices, listVendorServices } = require('../repositories/serviceCatalogueRepository');
 const { loadNotifications } = require('../services/notificationQueryService');
-const { vendorCustomerFields } = require('../repositories/bookingHistoryRepository');
+const { vendorCustomerFields, vendorBookingResponse } = require('../repositories/bookingHistoryRepository');
+const { reviewForDisplay } = require('../services/customerShopService');
 const { loadVendorBookings } = require('../services/bookingHistoryService');
 const { getVendorDashboardStats } = require('../services/vendorDashboardService');
 const multer = require('multer');
@@ -636,10 +637,16 @@ const addCustomService = async (req, res) => {
       service_name,
       price,
       description,
-      is_available
+      is_available,
+      duration
     } = req.body;
 
-    // Validation — duration is fixed at 30 minutes per business rules
+    if (duration !== undefined && (!Number.isInteger(duration) || duration < 1 || duration > 1440)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Duration must be a whole number between 1 and 1440 minutes.'
+      });
+    }
     if (!service_name || !price) {
       return res.status(400).json({
         success: false,
@@ -667,51 +674,37 @@ const addCustomService = async (req, res) => {
         ) VALUES ($1, $2, 30, 'custom', 'active', NOW(), NOW())
         ON CONFLICT (service_name) DO UPDATE
           SET updated_at = NOW()
-        RETURNING service_id`,
+        RETURNING service_id, default_duration_minutes`,
         [service_name.trim(), description || null]
     );
 
     const newServiceId = masterResult.rows[0].service_id;
 
-    // Check if vendor already has this service linked
-    const existing = await db.query(
-        `SELECT vendor_service_id FROM vendor_services
-         WHERE vendor_id = $1 AND service_id = $2`,
-        [vendorId, newServiceId]
+    // A shared service name can have different durations at different salons.
+    const linked = await db.query(
+        `INSERT INTO vendor_services (
+           vendor_id, service_id, price, is_available, duration_minutes, status, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'active', NOW())
+         ON CONFLICT (vendor_id, service_id) DO UPDATE SET
+           price = EXCLUDED.price,
+           is_available = EXCLUDED.is_available,
+           duration_minutes = COALESCE(EXCLUDED.duration_minutes, vendor_services.duration_minutes),
+           status = 'active',
+           updated_at = NOW()
+         RETURNING vendor_service_id, duration_minutes`,
+        [vendorId, newServiceId, parseFloat(price), is_available !== false, duration ?? null]
     );
-
-    let vendorServiceId;
-    if (existing.rows.length > 0) {
-      // Already linked — update price & availability
-      const updated = await db.query(
-          `UPDATE vendor_services
-           SET price = $1, is_available = $2, status = 'active', updated_at = NOW()
-           WHERE vendor_id = $3 AND service_id = $4
-           RETURNING vendor_service_id`,
-          [parseFloat(price), is_available !== false, vendorId, newServiceId]
-      );
-      vendorServiceId = updated.rows[0].vendor_service_id;
-    } else {
-      // New link
-      const inserted = await db.query(
-          `INSERT INTO vendor_services (
-            vendor_id, service_id, price, is_available, status, created_at
-          ) VALUES ($1, $2, $3, $4, 'active', NOW())
-          RETURNING vendor_service_id`,
-          [vendorId, newServiceId, parseFloat(price), is_available !== false]
-      );
-      vendorServiceId = inserted.rows[0].vendor_service_id;
-    }
+    const link = linked.rows[0];
 
     res.status(201).json({
       success: true,
       message: 'Custom service added successfully.',
       data: {
-        vendor_service_id: vendorServiceId,
+        vendor_service_id: link.vendor_service_id,
         service_id: newServiceId,
         service_name: service_name.trim(),
         price: parseFloat(price),
-        duration_minutes: 30,
+        duration_minutes: link.duration_minutes ?? masterResult.rows[0].default_duration_minutes ?? 30,
         is_available: is_available !== false
       }
     });
@@ -870,7 +863,7 @@ const updateVendorService = async (req, res) => {
          sm.service_description  AS description,
          sm.category,
          vs.price,
-         sm.default_duration_minutes AS duration_minutes,
+         COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) AS duration_minutes,
          vs.is_available,
          sm.image_url,
          vs.created_at
@@ -1016,8 +1009,8 @@ const getBookingDetails = async (req, res) => {
         `SELECT 
         b.*,
         ${vendorCustomerFields},
-        CASE WHEN b.user_id <> b.vendor_id THEN u.email END AS customer_email,
-        CASE WHEN b.user_id <> b.vendor_id THEN up.profile_picture END AS customer_photo
+        CASE WHEN b.booking_status = 'confirmed' AND b.user_id <> b.vendor_id
+             AND u.status = 'active' THEN u.phone_number END AS customer_phone
       FROM bookings b
       LEFT JOIN users u ON b.user_id = u.user_id
       LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
@@ -1044,7 +1037,7 @@ const getBookingDetails = async (req, res) => {
       success: true,
       message: 'Booking details retrieved successfully.',
       data: {
-        ...booking.rows[0],
+        ...vendorBookingResponse(booking.rows[0], { details: true }),
         services: services.rows
       }
     });
@@ -1127,7 +1120,7 @@ const acceptBooking = async (req, res) => {
     res.json({
       success: true,
       message: 'Booking accepted successfully.',
-      data: result.rows[0],
+      data: vendorBookingResponse(result.rows[0]),
     });
   } catch (error) {
     if (client) await client.query('ROLLBACK').catch(() => {});
@@ -1227,7 +1220,7 @@ const rejectBooking = async (req, res) => {
     res.json({
       success: true,
       message: booking_status === 'confirmed' ? 'Booking cancelled successfully.' : 'Booking rejected successfully.',
-      data: result.rows[0],
+      data: vendorBookingResponse(result.rows[0]),
     });
   } catch (error) {
     console.error('Reject booking error:', error);
@@ -1306,7 +1299,7 @@ const completeBooking = async (req, res) => {
     );
 
     if (String(customerId) === String(vendorId)) {
-      return res.json({ success: true, message: 'Booking completed successfully.', data: result.rows[0] });
+      return res.json({ success: true, message: 'Booking completed successfully.', data: vendorBookingResponse(result.rows[0]) });
     }
 
     // In-app notification for customer
@@ -1341,7 +1334,7 @@ const completeBooking = async (req, res) => {
     res.json({
       success: true,
       message: 'Booking completed successfully.',
-      data: result.rows[0],
+      data: vendorBookingResponse(result.rows[0]),
     });
   } catch (error) {
     console.error('Complete booking error:', error);
@@ -1400,7 +1393,7 @@ const markNoShow = async (req, res) => {
     res.json({
       success: true,
       message: 'Booking marked as no-show.',
-      data: result.rows[0]
+      data: vendorBookingResponse(result.rows[0])
     });
 
   } catch (error) {
@@ -1512,7 +1505,7 @@ const createOfflineBooking = async (req, res) => {
 
     for (const service of services) {
       const serviceCheck = await client.query(
-          `SELECT vs.price, vs.service_id, sm.service_name, sm.default_duration_minutes
+          `SELECT vs.price, vs.service_id, sm.service_name, COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) AS default_duration_minutes
          FROM vendor_services vs
          INNER JOIN services_master sm ON vs.service_id = sm.service_id
          WHERE vs.vendor_service_id = $1 AND vs.vendor_id = $2 AND vs.status = 'active'
@@ -2165,8 +2158,7 @@ const getVendorReviews = async (req, res) => {
         r.created_at,
         b.booking_id,
         b.booking_date,
-        COALESCE(up.name) as customer_name,
-        up.profile_picture as customer_photo
+        up.name as customer_name
       FROM reviews r
       INNER JOIN bookings b ON r.booking_id = b.booking_id
       LEFT JOIN users u ON r.user_id = u.user_id
@@ -2186,7 +2178,7 @@ const getVendorReviews = async (req, res) => {
       success: true,
       message: 'Reviews retrieved successfully.',
       data: {
-        reviews: reviews.rows,
+        reviews: reviews.rows.map(reviewForDisplay),
         pagination: {
           total: parseInt(total.rows[0].count),
           page: parseInt(page),

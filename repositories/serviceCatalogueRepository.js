@@ -59,7 +59,7 @@ function listVendorServices(vendorId) {
         sm.service_name,
         sm.service_description as description,
         vs.price,
-        sm.default_duration_minutes as duration_minutes,
+        COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) as duration_minutes,
         sm.category,
         vs.is_available,
         sm.image_url,

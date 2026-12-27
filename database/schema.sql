@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS public.vendor_services
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     deleted_at timestamp without time zone,
     status character varying(20) COLLATE pg_catalog."default" DEFAULT 'active'::character varying,
+    duration_minutes integer CHECK (duration_minutes BETWEEN 1 AND 1440),
     CONSTRAINT vendor_services_pkey PRIMARY KEY (vendor_service_id),
     CONSTRAINT vendor_services_vendor_service_key UNIQUE (vendor_id, service_id),
     CONSTRAINT vendor_services_vendor_id_fkey FOREIGN KEY (vendor_id)

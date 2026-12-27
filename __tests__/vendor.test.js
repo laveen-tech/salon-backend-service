@@ -598,7 +598,6 @@ describe('POST /api/vendor/custom-service', () => {
     dc();
     db.query
       .mockResolvedValueOnce({ rows: [{ service_id: 99 }] })  // INSERT/upsert services_master
-      .mockResolvedValueOnce({ rows: [] })                      // existing vendor link check
       .mockResolvedValueOnce({ rows: [{ vendor_service_id: 50 }] }); // INSERT vendor_services
 
     const res = await request(app)
@@ -609,6 +608,35 @@ describe('POST /api/vendor/custom-service', () => {
     expect(res.statusCode).toBe(201);
     expect(res.body.success).toBe(true);
     expect(res.body.data).toHaveProperty('service_name', 'Threading');
+    expect(res.body.data.duration_minutes).toBe(30);
+  });
+
+  test.each([[20, 60], [21, 45]])('vendor %i sets %i minutes for a shared service', async (vendorId, duration) => {
+    dc();
+    db.query
+      .mockResolvedValueOnce({ rows: [{ service_id: 99, default_duration_minutes: 30 }] })
+      .mockResolvedValueOnce({ rows: [{ vendor_service_id: 50, duration_minutes: duration }] });
+    const res = await request(app)
+      .post('/api/vendor/custom-service')
+      .set(auth(makeVendorToken(vendorId)))
+      .send({ service_name: 'Threading', price: 50, duration });
+
+    expect(res.statusCode).toBe(201);
+    expect(res.body.data.duration_minutes).toBe(duration);
+    expect(db.query).toHaveBeenLastCalledWith(
+      expect.stringContaining('ON CONFLICT (vendor_id, service_id)'),
+      [vendorId, 99, 50, true, duration]
+    );
+  });
+
+  test.each([0, -1, 1.5, 1441, null])('rejects invalid duration %p before saving', async duration => {
+    dc();
+    const res = await request(app)
+      .post('/api/vendor/custom-service')
+      .set(auth(makeVendorToken()))
+      .send({ service_name: 'Threading', price: 50, duration });
+    expect(res.statusCode).toBe(400);
+    expect(db.query).toHaveBeenCalledTimes(1);
   });
 
   test('should return 400 when service_name is missing', async () => {
@@ -762,6 +790,7 @@ describe('GET /api/vendor/bookings', () => {
     expect(sql).toContain(condition);
     expect(sql).toContain(dates.booking_date ? "AT TIME ZONE 'Asia/Kolkata'" : 'b.booking_date DESC');
     expect(sql).toContain(dates.booking_date ? 'b.booking_time ASC' : 'b.booking_time DESC');
+    expect(sql).toContain(dates.booking_date ? 'b.booking_id ASC' : 'b.booking_id DESC');
     expect(params).toEqual([20, 'confirmed', ...dateParams, '5', 5]);
   });
 
@@ -778,6 +807,7 @@ describe('GET /api/vendor/bookings', () => {
     expect(res.body.success).toBe(true);
     expect(Array.isArray(res.body.data.bookings)).toBe(true);
     expect(res.body.data.pagination).toHaveProperty('total', 2);
+    expect(db.query.mock.calls[2][0]).not.toMatch(/phone_number|u.email/);
   });
 
   test('should support status filter', async () => {
@@ -843,6 +873,24 @@ describe('POST /api/vendor/bookings/offline', () => {
 // ──────────────────────────────────────────────────────────────────────────────
 
 describe('GET /api/vendor/bookings/:bookingId', () => {
+  test.each([
+    ['confirmed', false], ['confirmed', true], ['pending', false],
+    ['cancelled', false], ['completed', false], ['no_show', false]
+  ])('customer phone in details for %s, offline=%s', async (status, offline) => {
+    dc();
+    const phone = '+919000000001';
+    db.query.mockResolvedValueOnce({ rows: [{
+      ...mockBooking, booking_status: status, user_id: offline ? 20 : 10,
+      customer_phone: phone, customer_email: 'example@example.com',
+      customer_notes: offline ? 'Walk-in: Guest | Phone: ' + phone : null
+    }] }).mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).get('/api/vendor/bookings/200').set(auth(makeVendorToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.customer_phone).toBe(status === 'confirmed' && !offline ? phone : undefined);
+    expect(res.body.data).not.toHaveProperty('customer_email');
+    if (offline) expect(res.body.data).not.toHaveProperty('customer_notes');
+    expect(db.query.mock.calls[1][0]).toContain('b.vendor_id = $2');
+  });
   test('should return booking details', async () => {
     const token = makeVendorToken(20);
     dc();

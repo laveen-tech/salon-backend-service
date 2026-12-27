@@ -2,6 +2,14 @@ const {
   findShops, findVisibleShop, getApprovedImages, getAvailableServices, getRecentReviews
 } = require('../repositories/customerShopRepository');
 
+function reviewForDisplay(review) {
+  const names = (review.customer_name || '').trim().split(/\s+/);
+  const first = names[0] || 'Customer';
+  const initial = names.length > 1 ? ' ' + Array.from(names[names.length - 1])[0] + '.' : '';
+  const { customer_photo, ...fields } = review;
+  return { ...fields, customer_name: first + initial };
+}
+
 async function loadCustomerShopDetails(shopId) {
   const shop = await findVisibleShop(shopId);
   if (shop.rows.length === 0) return null;
@@ -17,7 +25,7 @@ async function loadCustomerShopDetails(shopId) {
     ...shopData,
     images: images.rows,
     services: services.rows,
-    reviews: reviews.rows
+    reviews: reviews.rows.map(reviewForDisplay)
   };
 }
 
@@ -34,4 +42,4 @@ async function loadCustomerShops({ city, search, category, sort_by, page, limit,
   };
 }
 
-module.exports = { loadCustomerShopDetails, loadCustomerShops };
+module.exports = { loadCustomerShopDetails, loadCustomerShops, reviewForDisplay };

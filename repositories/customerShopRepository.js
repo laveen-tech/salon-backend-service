@@ -21,13 +21,10 @@ function findVisibleShop(shopId) {
         vm.average_rating,
         vm.total_reviews,
         vm.total_bookings,
-        vm.completed_bookings,
-        up.name as owner_name,
-        u.phone_number as contact_number
+        vm.completed_bookings
       FROM users u
       INNER JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
       LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
-      LEFT JOIN user_profiles up ON u.user_id = up.user_id AND up.is_current = true
       WHERE vsd.shop_id = $1 
         AND vsd.status = 'active'
         AND u.status = 'active' 
@@ -53,7 +50,7 @@ function getAvailableServices(vendorId) {
         sm.service_description as description,
         sm.category,
         vs.price,
-        sm.default_duration_minutes as duration_minutes,
+        COALESCE(vs.duration_minutes, sm.default_duration_minutes, 30) as duration_minutes,
         vs.is_available
       FROM vendor_services vs
       INNER JOIN services_master sm ON vs.service_id = sm.service_id
@@ -70,11 +67,9 @@ function getRecentReviews(vendorId) {
         r.rating,
         r.review_text,
         r.created_at,
-        up.name as customer_name,
-        (SELECT profile_picture FROM user_profiles 
-         WHERE user_id = r.user_id AND is_current = true) as customer_photo
+        up.name as customer_name
       FROM reviews r
-      LEFT JOIN user_profiles up ON r.user_id = up.user_id AND up.is_current = true
+      LEFT JOIN user_profiles up ON r.user_id = up.user_id AND up.is_current = true AND up.is_current = true
       WHERE r.vendor_id = $1 AND r.status = 'active'
       ORDER BY r.created_at DESC
       LIMIT 10`, [vendorId]);
