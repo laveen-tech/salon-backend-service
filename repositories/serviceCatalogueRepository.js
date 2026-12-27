@@ -41,6 +41,8 @@ function listVendorMasterServices() {
         service_name,
         service_description AS description,
         default_duration_minutes AS duration_minutes,
+        base_price,
+        category,
         service_type,
         status
       FROM services_master

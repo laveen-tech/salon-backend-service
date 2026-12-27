@@ -194,13 +194,13 @@ describe('Same-day offline reservations', () => {
 
   test('cancels only the vendor’s own confirmed offline reservation', async () => {
     db.query.mockReset().mockResolvedValueOnce({ rows: [{ booking_id: 42 }] }).mockResolvedValueOnce({ rows: [] });
-    const req = { user: request.user, params: { bookingId: '42' } };
+    const req = { user: request.user, params: { bookingId: '42' }, body: { cancellation_reason: 'Customer requested' } };
     const res = reply();
     await vendor.cancelOfflineBooking(req, res);
     expect(res.json.mock.calls[0][0].success).toBe(true);
     expect(db.query.mock.calls[0][0]).toContain("vendor_id = $2 AND user_id = $2");
     expect(db.query.mock.calls[0][0]).toContain("booking_status = 'confirmed'");
-    expect(db.query.mock.calls[0][1]).toEqual([42, 20]);
+    expect(db.query.mock.calls[0][1]).toEqual([42, 20, 'Customer requested']);
     await vendor.cancelOfflineBooking(req, res);
     expect(res.status).toHaveBeenCalledWith(409);
   });

@@ -637,9 +637,15 @@ const addCustomService = async (req, res) => {
       service_name,
       price,
       description,
+      category,
       is_available,
       duration
     } = req.body;
+
+    if (category != null && (typeof category !== 'string' || category.trim().length > 100)) {
+      return res.status(400).json({ success: false, message: 'Category must be a string of at most 100 characters.' });
+    }
+    const serviceCategory = category?.trim() || 'Other';
 
     if (duration !== undefined && (!Number.isInteger(duration) || duration < 1 || duration > 1440)) {
       return res.status(400).json({
@@ -668,14 +674,16 @@ const addCustomService = async (req, res) => {
           service_description,
           default_duration_minutes,
           service_type,
+          category,
           status,
           created_at,
           updated_at
-        ) VALUES ($1, $2, 30, 'custom', 'active', NOW(), NOW())
+        ) VALUES ($1, $2, 30, 'custom', $3, 'active', NOW(), NOW())
         ON CONFLICT (service_name) DO UPDATE
-          SET updated_at = NOW()
+          SET category = COALESCE(NULLIF(TRIM(services_master.category), ''), EXCLUDED.category),
+              updated_at = NOW()
         RETURNING service_id, default_duration_minutes`,
-        [service_name.trim(), description || null]
+        [service_name.trim(), description || null, serviceCategory]
     );
 
     const newServiceId = masterResult.rows[0].service_id;
@@ -1413,16 +1421,21 @@ const cancelOfflineBooking = async (req, res) => {
     if (!Number.isSafeInteger(id) || id < 1) {
       return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
     }
+    const reason = typeof req.body?.cancellation_reason === 'string'
+      ? req.body.cancellation_reason.trim() : '';
+    if (reason.length > 1000) {
+      return res.status(400).json({ success: false, message: 'Cancellation reason is too long.' });
+    }
     const result = await db.query(
       `WITH cancelled AS (
-        UPDATE bookings SET booking_status = 'cancelled', cancelled_by = 'vendor', updated_at = NOW()
+        UPDATE bookings SET booking_status = 'cancelled', cancelled_by = 'vendor', cancellation_reason = COALESCE(NULLIF($3, ''), cancellation_reason), updated_at = NOW()
         WHERE booking_id = $1 AND vendor_id = $2 AND user_id = $2 AND status = 'active'
           AND booking_status = 'confirmed' AND guest_name IS NOT NULL
         RETURNING booking_id, vendor_id
       ), metrics AS (
         UPDATE vendor_metrics SET cancelled_bookings = COALESCE(cancelled_bookings, 0) + 1, updated_at = NOW()
         WHERE vendor_id IN (SELECT vendor_id FROM cancelled)
-      ) SELECT booking_id FROM cancelled`, [id, vendorId]);
+      ) SELECT booking_id FROM cancelled`, [id, vendorId, reason]);
     if (!result.rows.length) {
       return res.status(409).json({ success: false, message: 'This offline reservation is no longer available. Refresh bookings.' });
     }

@@ -611,6 +611,31 @@ describe('POST /api/vendor/custom-service', () => {
     expect(res.body.data.duration_minutes).toBe(30);
   });
 
+  test.each([['Beard', 'Beard'], ['  Skin  ', 'Skin'], [undefined, 'Other'], ['', 'Other']])(
+    'saves category %p with fallback %s', async (category, expected) => {
+      dc();
+      db.query
+        .mockResolvedValueOnce({ rows: [{ service_id: 99, default_duration_minutes: 30 }] })
+        .mockResolvedValueOnce({ rows: [{ vendor_service_id: 50 }] });
+      const res = await request(app).post('/api/vendor/custom-service')
+        .set(auth(makeVendorToken()))
+        .send({ service_name: 'Threading', price: 50, category });
+      expect(res.statusCode).toBe(201);
+      const [sql, params] = db.query.mock.calls[1];
+      expect(sql).toContain('category = COALESCE');
+      expect(params).toEqual(['Threading', null, expected]);
+    }
+  );
+
+  test('rejects invalid category before saving', async () => {
+    dc();
+    const res = await request(app).post('/api/vendor/custom-service')
+      .set(auth(makeVendorToken()))
+      .send({ service_name: 'Threading', price: 50, category: {} });
+    expect(res.statusCode).toBe(400);
+    expect(db.query).toHaveBeenCalledTimes(1);
+  });
+
   test.each([[20, 60], [21, 45]])('vendor %i sets %i minutes for a shared service', async (vendorId, duration) => {
     dc();
     db.query
