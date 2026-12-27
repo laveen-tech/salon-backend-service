@@ -996,8 +996,8 @@ const _notifyVendorNewBooking = async ({
         notification: {
           title:        notifTitle,
           body:         notifBody,
-          channelId:    'new_bookings',    // matches kBookingChannel.id in Flutter
-          sound:        'booking_alert',   // matches res/raw/booking_alert.mp3
+          channelId:    'vendor_bookings_v2', // matches kBookingChannel.id in Flutter
+          sound:        'vendor_booking_alert', // matches res/raw/vendor_booking_alert.mp3
           defaultSound: false,
           priority:     'high',
         },
