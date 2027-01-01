@@ -1,5 +1,38 @@
 const db = require('../config/database');
 
+// Use the same operating status for discovery, filtering and salon details.
+// Temporary blocks store the start in "Block: HH:MM - HH:MM" and the end in early_close_time.
+function operatingHours(timestamp) {
+  return `
+    CROSS JOIN (SELECT ${timestamp} AT TIME ZONE 'Asia/Kolkata' AS ist) clock
+    CROSS JOIN LATERAL (
+      SELECT CASE
+        WHEN vsd.open_time IS NULL OR vsd.close_time IS NULL
+          OR clock.ist::time < vsd.open_time OR clock.ist::time >= vsd.close_time
+          OR lower(trim(vsd.weekly_holiday)) = lower(to_char(clock.ist, 'FMDay'))
+          OR EXISTS (
+            SELECT 1 FROM vendor_holidays h
+            WHERE h.vendor_id = u.user_id AND h.status = 'active'
+              AND h.holiday_date = clock.ist::date
+          )
+          OR EXISTS (
+            SELECT 1 FROM vendor_early_closures c
+            WHERE c.vendor_id = u.user_id AND c.status = 'active'
+              AND c.closure_date = clock.ist::date
+              AND CASE
+                WHEN c.reason LIKE 'Block:%' THEN
+                  clock.ist::time >= substring(c.reason FROM 'Block:[[:space:]]*([01]?[0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9])')::time
+                  AND clock.ist::time < c.early_close_time
+                ELSE clock.ist::time >= c.early_close_time
+              END
+          ) THEN 'closed'
+        WHEN clock.ist::time >= vsd.break_start_time
+          AND clock.ist::time < vsd.break_end_time THEN 'break'
+        ELSE 'open'
+      END AS operating_status
+    ) hours`;
+}
+
 function findVisibleShop(shopId) {
   return db.query(`
       SELECT 
@@ -21,10 +54,12 @@ function findVisibleShop(shopId) {
         vm.average_rating,
         vm.total_reviews,
         vm.total_bookings,
-        vm.completed_bookings
+        vm.completed_bookings,
+        hours.operating_status
       FROM users u
       INNER JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
       LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
+      ${operatingHours('statement_timestamp()')}
       WHERE vsd.shop_id = $1 
         AND vsd.status = 'active'
         AND u.status = 'active' 
@@ -75,13 +110,13 @@ function getRecentReviews(vendorId) {
       LIMIT 10`, [vendorId]);
 }
 
-async function findShops({ city, search, category, sort_by, page, limit, latitude, longitude }) {
+async function findShops({ city, search, category, sort_by, page, limit, latitude, longitude, openNow = false }) {
     const offset = (page - 1) * limit;
     const hasLocation = latitude && longitude &&
         !isNaN(parseFloat(latitude)) &&
         !isNaN(parseFloat(longitude));
 
-    let query = `
+    let columns = `
       SELECT 
         u.user_id as vendor_id,
         vsd.shop_id,
@@ -101,6 +136,7 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
         vm.average_rating,
         vm.total_reviews,
         vm.total_bookings,
+        hours.operating_status,
         (SELECT document_url FROM vendor_documents 
          WHERE vendor_id = u.user_id 
            AND document_type IN ('shop_profile_image', 'shop_gallery_image')
@@ -111,11 +147,14 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
         (SELECT COUNT(*) FROM vendor_services vs 
          WHERE vs.vendor_id = u.user_id 
            AND vs.status = 'active' 
-           AND vs.is_available = true) as services_count
+           AND vs.is_available = true) as services_count`;
+
+    const joins = `
       FROM users u
       INNER JOIN vendor_shop_details vsd ON u.user_id = vsd.user_id
-      LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id
-      WHERE u.user_type = 'VENDOR' 
+      LEFT JOIN vendor_metrics vm ON u.user_id = vm.vendor_id`;
+    let filters = `
+      WHERE u.user_type = 'VENDOR'
         AND u.status = 'active' 
         AND vsd.status = 'active'
         AND vsd.verification_status IN ('approved', 'partially_approved')
@@ -131,7 +170,7 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
       paramCount = 3;
 
       // Re-inject distance into SELECT
-      query = query.replace(
+      columns = columns.replace(
           'vm.total_bookings,',
           `vm.total_bookings,
         ROUND(
@@ -147,37 +186,71 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
         )::float as distance,`
       );
     } else {
-      query = query.replace('vm.total_bookings,', 'vm.total_bookings, NULL as distance,');
+      columns = columns.replace('vm.total_bookings,', 'vm.total_bookings, NULL as distance,');
     }
 
     if (city) {
-      query += ` AND vsd.city ILIKE $${paramCount}`;
+      filters += ` AND vsd.city ILIKE $${paramCount}`;
       params.push(`%${city}%`);
       paramCount++;
     }
 
-    if (search) {
-      query += ` AND (vsd.shop_name ILIKE $${paramCount} OR vsd.shop_address ILIKE $${paramCount})`;
-      params.push(`%${search}%`);
-      paramCount++;
+    const term = typeof search === 'string' ? search.trim() : '';
+    let searchParam;
+    if (term) {
+      searchParam = `$${paramCount++}`;
+      params.push(`%${term}%`);
     }
 
+    const categoryCondition = category ? `AND sm.category = $${paramCount}` : '';
+    if (searchParam) {
+      filters += ` AND (
+        vsd.shop_name ILIKE ${searchParam} OR vsd.shop_address ILIKE ${searchParam}
+        OR EXISTS (
+          SELECT 1 FROM vendor_services vs
+          JOIN services_master sm ON sm.service_id = vs.service_id
+          WHERE vs.vendor_id = u.user_id AND vs.status = 'active'
+            AND vs.is_available = true AND sm.status = 'active'
+            AND sm.service_name ILIKE ${searchParam}
+            ${categoryCondition}
+        )
+      )`;
+    }
     if (category) {
-      query += ` AND EXISTS (
+      filters += ` AND EXISTS (
         SELECT 1 FROM vendor_services vs 
         INNER JOIN services_master sm ON vs.service_id = sm.service_id
         WHERE vs.vendor_id = u.user_id 
-          AND sm.category = $${paramCount}
+          ${categoryCondition}
           AND vs.status = 'active'
       )`;
       params.push(category);
       paramCount++;
     }
 
-    // Count total
-    const countQuery = `SELECT COUNT(*) FROM (${query}) as total_count`;
+    // Both queries must use the same instant when a boundary falls between them.
+    let timestamp = 'statement_timestamp()';
+    if (openNow) {
+      timestamp = `$${paramCount++}::timestamptz`;
+      params.push(new Date().toISOString());
+      filters += " AND hours.operating_status = 'open'";
+    }
+    const from = `${joins} ${operatingHours(timestamp)} ${filters}`;
+    const countQuery = `SELECT COUNT(*) FROM (${columns} ${from}) AS total_count`;
     const countResult = await db.query(countQuery, params);
     const total = parseInt(countResult.rows[0].count);
+
+    let query = `${columns},
+        (SELECT MIN(vs.price)::double precision
+         FROM vendor_services vs
+         INNER JOIN services_master sm ON sm.service_id = vs.service_id
+         WHERE vs.vendor_id = u.user_id
+           AND vs.status = 'active'
+           AND vs.is_available = true
+           AND sm.status = 'active'
+           AND vs.price > 0
+           ${categoryCondition}) AS min_price
+      ${from}`;
 
     // Sorting
     switch(sort_by) {
@@ -187,6 +260,9 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
             ? ` ORDER BY distance ASC NULLS LAST`
             : ` ORDER BY vm.average_rating DESC NULLS LAST`;
         break;
+      case 'price':
+        query += ` ORDER BY min_price ASC NULLS LAST`;
+        break;
       case 'reviews':
         query += ` ORDER BY vm.total_reviews DESC NULLS LAST`;
         break;
@@ -195,9 +271,7 @@ async function findShops({ city, search, category, sort_by, page, limit, latitud
     }
 
     query += `, vsd.shop_id ASC LIMIT $${paramCount} OFFSET $${paramCount + 1}`;
-    params.push(limit, offset);
-
-    const result = await db.query(query, params);
+    const result = await db.query(query, [...params, limit, offset]);
 
     return { rows: result.rows, total };
 }

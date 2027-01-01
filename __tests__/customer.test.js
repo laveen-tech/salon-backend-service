@@ -144,6 +144,85 @@ describe('GET /api/customer/shops', () => {
     expect(ids).toEqual(fixture.map(shop => shop.shop_id));
   });
 
+  test.each([undefined, 'Hair'])('sorts by eligible minimum price before pagination (category %s)', async category => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ count: '12' }] })
+      .mockResolvedValueOnce({ rows: [{ ...mockShop, min_price: 125.50 }, { ...mockShop, shop_id: 2, min_price: null }] });
+
+    const res = await request(app).get('/api/customer/shops')
+      .query({ latitude: '18.5', longitude: '73.8', city: 'Pune', search: 'Salon', category, sort_by: 'price', page: 2, limit: 10 })
+      .set(authHeader(makeCustomerToken()));
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.pagination).toEqual({ total: 12, page: 2, limit: 10, totalPages: 2 });
+    expect(res.body.data.shops.map(shop => shop.min_price)).toEqual([125.50, null]);
+    const [countSql, countParams] = db.query.mock.calls[1];
+    const [sql, params] = db.query.mock.calls[2];
+    expect(countSql).not.toContain('min_price');
+    expect(countParams).toEqual([18.5, 73.8, '%Pune%', '%Salon%', ...(category ? [category] : [])]);
+    expect(params).toEqual([...countParams, '10', 10]);
+    const priceSql = sql.slice(sql.indexOf('SELECT MIN(vs.price)'), sql.indexOf('AS min_price'));
+    expect(priceSql).toContain('vs.is_available = true');
+    expect(priceSql).toContain("vs.status = 'active'");
+    expect(priceSql).toContain("sm.status = 'active'");
+    expect(priceSql).toContain('vs.price > 0');
+    if (category) {
+      expect(priceSql).toContain('sm.category = $5');
+      expect(countSql).toContain('sm.category = $5');
+    } else {
+      expect(priceSql).not.toContain('sm.category');
+    }
+    expect(sql).toContain('ORDER BY min_price ASC NULLS LAST, vsd.shop_id ASC LIMIT');
+  });
+
+  test('service search and Open Now share the same filters and IST instant across count and page', async () => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ count: '11' }] })
+      .mockResolvedValueOnce({ rows: [{ ...mockShop, operating_status: 'open', min_price: 199 }] });
+    const res = await request(app).get('/api/customer/shops')
+      .query({ search: ' Haircut ', category: 'Hair', open_now: 'true', sort_by: 'price', page: 2, limit: 10 })
+      .set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.pagination).toEqual({ total: 11, page: 2, limit: 10, totalPages: 2 });
+    expect(res.body.data.shops[0].operating_status).toBe('open');
+    const [count, countParams] = db.query.mock.calls[1];
+    const [listing, listingParams] = db.query.mock.calls[2];
+    expect(countParams).toEqual(['%Haircut%', 'Hair', expect.any(String)]);
+    expect(listingParams).toEqual([...countParams, '10', 10]);
+    for (const sql of [count, listing]) {
+      expect(sql).toContain('sm.service_name ILIKE $1');
+      expect(sql).toContain('sm.category = $2');
+      expect(sql).toContain('vs.is_available = true');
+      expect(sql).toContain("sm.status = 'active'");
+      expect(sql).toContain("$3::timestamptz AT TIME ZONE 'Asia/Kolkata'");
+      expect(sql).toContain("hours.operating_status = 'open'");
+      expect(sql).toContain('vendor_holidays');
+      expect(sql).toContain('vendor_early_closures');
+    }
+    expect(listing).toContain('ORDER BY min_price ASC NULLS LAST, vsd.shop_id ASC LIMIT $4 OFFSET $5');
+  });
+
+  test.each([undefined, 'false'])('keeps closed salons without the Open Now filter (%s)', async open_now => {
+    dc();
+    db.query.mockResolvedValueOnce({ rows: [{ count: '1' }] })
+      .mockResolvedValueOnce({ rows: [{ ...mockShop, operating_status: 'closed' }] });
+    const res = await request(app).get('/api/customer/shops')
+      .query({ open_now, search: '  ' }).set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.shops[0].operating_status).toBe('closed');
+    expect(db.query.mock.calls[1][1]).toEqual([]);
+    expect(db.query.mock.calls[2][0]).not.toContain("hours.operating_status = 'open'");
+    expect(db.query.mock.calls[2][0]).not.toContain('sm.service_name ILIKE');
+  });
+
+  test('rejects an invalid Open Now filter before querying shops', async () => {
+    dc();
+    const res = await request(app).get('/api/customer/shops')
+      .query({ open_now: 'invalid' }).set(authHeader(makeCustomerToken()));
+    expect(res.statusCode).toBe(400);
+    expect(db.query).toHaveBeenCalledTimes(1);
+  });
+
   test('preserves location, city, search, category, sort and pagination parameters', async () => {
     dc();
     db.query.mockResolvedValueOnce({ rows: [{ count: '12' }] })

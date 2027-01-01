@@ -29,8 +29,9 @@ async function loadCustomerShopDetails(shopId) {
   };
 }
 
-async function loadCustomerShops({ city, search, category, sort_by, page, limit, latitude, longitude }) {
-  const { rows, total } = await findShops({ city, search, category, sort_by, page, limit, latitude, longitude });
+async function loadCustomerShops(filters) {
+  const { rows, total } = await findShops(filters);
+  const { page, limit } = filters;
   return {
     shops: rows,
     pagination: {

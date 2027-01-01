@@ -121,10 +121,17 @@ const getAllShops = async (req, res) => {
     const {
       city, search, category, sort_by = 'rating',
       page = 1, limit = 10,
-      latitude, longitude   // ✅ accept from query params
+      latitude, longitude, open_now
     } = req.query;
 
-    const data = await loadCustomerShops({ city, search, category, sort_by, page, limit, latitude, longitude });
+    if (open_now !== undefined && !['true', 'false'].includes(open_now)) {
+      return res.status(400).json({ success: false, message: 'open_now must be true or false.' });
+    }
+
+    const data = await loadCustomerShops({
+      city, search, category, sort_by, page, limit, latitude, longitude,
+      openNow: open_now === 'true'
+    });
 
     res.json({
       success: true,
